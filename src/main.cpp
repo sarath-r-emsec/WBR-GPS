@@ -253,6 +253,7 @@ int main(int argc, char** argv)
     // close_receiver() is defined before publish(), so it flags rather than
     // calls; the dispatch loop drains the flag once the batch is processed.
     bool republish_after_close = false;
+    bool scan_blind_logged      = false;
 
     if (!opt.hid_path.empty()) hid.set_path(opt.hid_path);
 
@@ -581,10 +582,30 @@ int main(int argc, char** argv)
             // not evidence of absence.
             std::vector<std::string> by_id;
             const bool scan_ok = list_by_id(by_id);
-            if (scan_ok) {
-                store.set_device_present(
-                    !match_in_listing(by_id, "Leo_Bodnar").empty());
-            }
+
+            // PRESENCE DOES NOT DEPEND ON by-id.
+            //
+            // Gating this on scan_ok alone was a confident wrong answer on
+            // exactly the machine the default-path fallback exists for: with
+            // no /dev/serial/by-id the scan fails every tick forever, so
+            // set_device_present() was never called and the field stayed
+            // latched at its default false -- while a Leo Bodnar sat
+            // attached, open via /dev/gpsdo, locked, and feeding good fixes.
+            //
+            // I had documented that as costing gsm_monitor its 10 MHz
+            // reference decision. A reviewer found it also costs the human:
+            // badge_status() tests device_present BEFORE has_fix
+            // (python/wbr_gps_client.py), so the GUI badge read a permanent
+            // "Not Connected" against a perfectly healthy GPS feed.
+            //
+            // The hidraw node is the fix. HidSource::discover() scans
+            // /sys/class/hidraw for vendor segment :00001DD2:, which is the
+            // Leo Bodnar and nothing else, and has no by-id dependency at
+            // all. So presence is "by-id says so OR we hold its HID node" --
+            // the same meaning the field always had, now derived from two
+            // independent paths instead of one fragile one.
+            const bool lbe_by_id = scan_ok && !match_in_listing(by_id, "Leo_Bodnar").empty();
+            store.set_device_present(lbe_by_id || hid.fd() >= 0);
 
             // HOT-SWITCH TO A BETTER RECEIVER
             //
@@ -614,7 +635,22 @@ int main(int argc, char** argv)
             const char* fallback_src_hint  = kPositionSourceLeoBodnar;
             bool        paths_known        = true;
             if (opt.serial_path.empty()) {
-                // A FAILED listing is ambiguous, and the two readings need
+                if (!scan_ok && !scan_blind_logged) {
+                // The cause is already logged by list_by_id. This is the
+                // CONSEQUENCE, which previously lived only in a source
+                // comment no operator reads. Said once, because this
+                // condition is permanent on the machines where it occurs.
+                std::fprintf(stderr,
+                             "[wbr-gpsd] by-id unreadable: receivers can only be found at %s, "
+                             "and a u-blox plugged in later will not be auto-discovered "
+                             "(use --serial). Leo Bodnar presence still comes from hidraw.\n",
+                             kDefaultSerialPath);
+                scan_blind_logged = true;
+            } else if (scan_ok) {
+                scan_blind_logged = false;
+            }
+
+            // A FAILED listing is ambiguous, and the two readings need
                 // opposite responses:
                 //
                 //   transient failure (EMFILE, a brief permissions blip)

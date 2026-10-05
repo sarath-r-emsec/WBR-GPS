@@ -100,8 +100,60 @@ static void test_selection_is_pure()
     ASSERT_TRUE(select_position(in) == select_position(in));
 }
 
+// --- the alternation a reviewer traced ------------------------------------
+// With retention restored, two receivers whose fix states alternate make the
+// published position swap between the vehicle's last point and the bench.
+// Every row is correctly labelled and carries has_fix=false where
+// appropriate, so this is the designed behaviour -- but it is deliberate, and
+// pinning it here stops it being "fixed" later by someone who reads the
+// symptom as a bug. The protection for a consumer is has_fix plus
+// position_source, never lat/lon alone.
+static void test_alternating_fix_states_alternate_the_source()
+{
+    SelectInputs in;
+    in.primary_open = true; in.fallback_open = true;
+
+    // Primary sees sky: it wins.
+    in.primary_has_fix = true;  in.fallback_has_fix = true;
+    ASSERT_TRUE(select_position(in) == PositionPick::Primary);
+
+    // Primary goes blind on a single GGA -- no staleness delay -- so the
+    // fallback's live fix takes over immediately.
+    in.primary_has_fix = false;
+    ASSERT_TRUE(select_position(in) == PositionPick::Fallback);
+
+    // Both blind: the primary is still named, and publishes ITS retained
+    // point. That is the backward-in-time jump the reviewer described; it is
+    // safe only because has_fix is false and the label is the primary's.
+    in.fallback_has_fix = false;
+    ASSERT_TRUE(select_position(in) == PositionPick::Primary);
+
+    // Fallback alone regains: back to the bench point, correctly labelled.
+    in.fallback_has_fix = true;
+    ASSERT_TRUE(select_position(in) == PositionPick::Fallback);
+}
+
+// No hysteresis by design: there is no "prefer the one I was already using"
+// input, so selection is a pure function of the current fix states. Recorded
+// so the absence is a known property rather than an oversight.
+static void test_selection_has_no_hysteresis()
+{
+    SelectInputs a;
+    a.primary_open = true; a.fallback_open = true; a.fallback_has_fix = true;
+    const PositionPick first = select_position(a);
+    a.primary_has_fix = true;
+    const PositionPick second = select_position(a);
+    a.primary_has_fix = false;
+    const PositionPick third = select_position(a);
+    ASSERT_TRUE(first == PositionPick::Fallback);
+    ASSERT_TRUE(second == PositionPick::Primary);
+    ASSERT_TRUE(third == first);          // returns, no stickiness
+}
+
 static void run_tests()
 {
+    test_alternating_fix_states_alternate_the_source();
+    test_selection_has_no_hysteresis();
     test_primary_with_a_fix_wins();
     test_blind_primary_falls_back_to_a_fixed_fallback();
     test_primary_absent_uses_the_fallback();
