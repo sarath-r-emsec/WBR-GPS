@@ -1,4 +1,5 @@
 #include "wbr_gps/json_io.hpp"
+#include "wbr_gps/gps_types.hpp"
 #include "test_util.h"
 
 #include <limits>
@@ -227,8 +228,39 @@ static void test_non_finite_position()
     ASSERT_NEAR(b.lat, 0.0, 1e-9);
     ASSERT_NEAR(b.lon, 0.0, 1e-9);
 }
+static void test_position_source_round_trips()
+{
+    wbr_gps::Snapshot a;
+    a.position_source = wbr_gps::kPositionSourceUBlox;
+    wbr_gps::Snapshot b;
+    ASSERT_TRUE(wbr_gps::snapshot_from_json(wbr_gps::snapshot_to_json(a, 0), b));
+    ASSERT_TRUE(b.position_source == wbr_gps::kPositionSourceUBlox);
+}
+
+static void test_missing_position_source_reads_as_unknown()
+{
+    // A peer older than the two-receiver change omits the key. That must read
+    // as "" -- which Snapshot::position_source documents as "do not trust as
+    // a survey fix" -- and must not corrupt its neighbours.
+    const std::string line =
+        "{\"class\":\"FIX\",\"seq\":7,\"device_present\":true,\"serial_ok\":true,"
+        "\"hid_ok\":true,\"gpsdo_locked\":true,\"has_fix\":true,\"fix_quality\":1,"
+        "\"satellites\":6,\"hdop\":1.20,\"lat\":13.0000000,\"lon\":77.0000000,"
+        "\"alt_m\":900.00,\"speed_kph\":0.000,\"time_utc\":\"123519.00\","
+        "\"fix_age_ms\":10}";
+    wbr_gps::Snapshot b;
+    b.position_source = "stale";
+    ASSERT_TRUE(wbr_gps::snapshot_from_json(line, b));
+    ASSERT_TRUE(b.position_source.empty());
+    ASSERT_TRUE(b.has_fix);
+    ASSERT_TRUE(b.satellites == 6);
+    ASSERT_TRUE(b.time_utc == "123519.00");
+}
+
 static void run_tests()
 {
+    test_position_source_round_trips();
+    test_missing_position_source_reads_as_unknown();
     test_round_trip();
     test_all_false_round_trip();
     test_class_field();

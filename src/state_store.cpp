@@ -43,6 +43,41 @@ void StateStore::set_position_source(const std::string& v)
     bump();
 }
 
+void StateStore::adopt_position(const Snapshot& from, const std::string& source)
+{
+    snap_.has_fix     = from.has_fix;
+    snap_.fix_quality = from.fix_quality;
+    snap_.satellites  = from.satellites;
+    snap_.hdop        = from.hdop;
+    snap_.lat         = from.lat;
+    snap_.lon         = from.lon;
+    snap_.alt_m       = from.alt_m;
+    snap_.speed_kph   = from.speed_kph;
+    snap_.time_utc    = from.time_utc;
+    snap_.fix_mono_ms = from.fix_mono_ms;
+    snap_.position_source = source;
+    bump();
+}
+
+void StateStore::invalidate_position(const std::string& source)
+{
+    // Zeroed, not retained. A "last known position" is only meaningful while
+    // attributed to the receiver that measured it; once the label changes it
+    // is worse than nothing.
+    snap_.has_fix     = false;
+    snap_.fix_quality = 0;
+    snap_.satellites  = 0;
+    snap_.hdop        = 0.0;
+    snap_.lat         = 0.0;
+    snap_.lon         = 0.0;
+    snap_.alt_m       = 0.0;
+    snap_.speed_kph   = 0.0;
+    snap_.time_utc.clear();
+    snap_.fix_mono_ms = 0;
+    snap_.position_source = source;
+    bump();
+}
+
 void StateStore::set_gpsdo_locked(bool v)
 {
     if (snap_.gpsdo_locked == v) return;
