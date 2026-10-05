@@ -15,7 +15,7 @@
 #include "client_table.hpp"
 
 #include "wbr_gps/device_presence.hpp"
-#include "wbr_gps/handover.hpp"
+#include "wbr_gps/position_select.hpp"
 #include "wbr_gps/gps_types.hpp"
 #include "wbr_gps/hid_source.hpp"
 #include "wbr_gps/serial_source.hpp"
@@ -212,36 +212,47 @@ int main(int argc, char** argv)
     }
     if (!epoll_add(ep, server.listen_fd(), EPOLLIN)) { ::close(ep); return 1; }
 
-    StateStore   store;
-    SerialSource serial;
-    HidSource    hid;
-    serial.set_baud(opt.baud);
+    StateStore store;          // published to clients
+    HidSource  hid;
 
-    // THE PROBE: a second port, open only during a handover.
+    // BOTH RECEIVERS, HELD OPEN AT ONCE.
     //
-    // A better receiver appearing is not a reason to start serving from it.
-    // Measured on the real hardware: switching the instant the SparkFun was
-    // replugged produced 63+ SECONDS of has_fix=false while it reacquired,
-    // with the Leo Bodnar sitting there holding a good 7-satellite fix,
-    // unused. Switching on presence trades a working position for a blank
-    // one, and does it at exactly the wrong moment -- plugging the survey
-    // receiver in on the way out of the door.
+    // Each parses into its own store; neither is published directly.
+    // select_position() picks which one feeds `store` every tick. See
+    // position_select.hpp for why both are open rather than one at a time --
+    // in short, because "attached but blind" is the case that matters on a
+    // drive test and a one-port design cannot express a fallback for it.
     //
-    // So the newcomer is opened ALONGSIDE the one we serve and parsed into
-    // its own store, which nothing publishes. Only when it reports a fix of
-    // its own is it promoted. Until then the incumbent keeps serving.
-    //
-    // Its NMEA is deliberately NOT forwarded to raw subscribers: gps_capture
-    // writes one file, and interleaving two receivers' sentences into it
-    // would produce a capture that looks valid and describes nothing.
-    //
-    // Two ports held at once is consistent with G1 -- the daemon is still the
-    // single owner of both. The probe stays open as long as a preferred-but-
-    // fixless receiver is attached, which also keeps it warm, so promotion is
-    // instant once it does fix.
-    SerialSource probe;
-    StateStore   probe_store;
-    probe.set_baud(opt.baud);
+    // Raw NMEA is forwarded to subscribers from the SELECTED receiver only.
+    // gps_capture writes one file; interleaving two receivers' sentences would
+    // produce a capture that looks valid and describes nothing.
+    struct Receiver {
+        SerialSource src;
+        StateStore   store;
+        const char*  role = "";          // for logs; what this slot is FOR
+        // The kPositionSource* name of the device actually open, decided ONCE
+        // when it is opened. Never re-derived while the fd is live: review
+        // found the pinned path recomputing it from the filesystem every tick
+        // while the data came from an fd opened minutes earlier, so a udev
+        // symlink re-point published one receiver's coordinates under the
+        // other's name -- the exact confident-wrong row position_source
+        // exists to let a consumer reject.
+        std::string  open_source;
+        bool         fail_logged = false;
+    };
+    Receiver primary;    // SparkFun u-blox survey board
+    Receiver fallback;   // Leo Bodnar GPSDO
+    primary.src.set_baud(opt.baud);
+    fallback.src.set_baud(opt.baud);
+    primary.role  = "primary";
+    fallback.role = "fallback";
+
+    // Which receiver was selected last tick; decides NMEA forwarding.
+    PositionPick selected = PositionPick::None;
+    // close_receiver() is defined before publish(), so it flags rather than
+    // calls; the dispatch loop drains the flag once the batch is processed.
+    bool republish_after_close = false;
+
     if (!opt.hid_path.empty()) hid.set_path(opt.hid_path);
 
     ClientTable clients(ep, server);
@@ -249,41 +260,89 @@ int main(int argc, char** argv)
     // Logged once per outage rather than once per retry: with a 5 s backoff
     // ceiling an absent device would otherwise write a line to the journal
     // every five seconds forever.
-    bool serial_fail_logged = false;
-    bool hid_fail_logged    = false;
-    bool probe_fail_logged  = false;
+    bool hid_fail_logged = false;
 
-    auto close_serial = [&](const char* why) {
-        if (serial.fd() >= 0) {
+    // Closing a receiver RESETS ITS STORE. select_position() trusts has_fix,
+    // so a store left holding a fix from before its device was unplugged
+    // would let a dead receiver's last position be published as current --
+    // the contract is written down in test_position_select.cpp.
+    auto close_receiver = [&](Receiver& r, const char* why) {
+        if (r.src.fd() >= 0) {
             // Only when we still hold it. SerialSource::on_readable() closes
             // the fd itself on a hard error, and closing an fd already
             // removes it from the epoll set.
-            epoll_drop(ep, serial.fd());
-            serial.close_device();
+            epoll_drop(ep, r.src.fd());
+            r.src.close_device();
         }
-        store.set_serial_ok(false);
-        // The position goes with it. close_hid() already reasons this way
-        // about gpsdo_locked -- "we no longer know the lock state, so we must
-        // stop asserting the last one we saw" -- and the identical argument
-        // applies here: we no longer know where we are, and a retained
-        // position next to a position_source naming a receiver we have just
-        // let go of is a confident wrong answer. Review found this asymmetry:
-        // position_source was set on open and cleared on promotion, and
-        // nowhere else, so every other teardown left it stale.
-        store.invalidate_position("");
-        serial.note_retry(now_mono_ms());
-        std::fprintf(stderr, "[wbr-gpsd] serial closed: %s\n", why);
+        // Logged unconditionally. Inside the fd>=0 guard it was dead on the
+        // read-error path -- on_readable() self-closes before returning
+        // false, so a hard device failure lost its "closed" line entirely.
+        std::fprintf(stderr, "[wbr-gpsd] %s (%s) closed: %s\n",
+                     r.role, r.open_source.empty() ? "unidentified" : r.open_source.c_str(), why);
+        r.store = StateStore{};
+        r.open_source.clear();
+        // A second, different open failure after a replug must be reported.
+        // Leaving this set made "logged once per outage" mean once per
+        // process lifetime.
+        r.fail_logged = false;
+        r.src.note_retry(now_mono_ms());
+        // Re-select immediately. Leaving this to the next periodic tick left
+        // up to 500 ms in which the published snapshot asserted this dead
+        // receiver's fix, answering `get` requests and heartbeat broadcasts
+        // with it. The old single-receiver close did this inline; the rewrite
+        // dropped it.
+        republish_after_close = true;
     };
 
-    auto close_probe = [&](const char* why) {
-        if (probe.fd() >= 0) {
-            epoll_drop(ep, probe.fd());
-            probe.close_device();
-            std::fprintf(stderr, "[wbr-gpsd] probe closed: %s\n", why);
+    // SELECT AND PUBLISH. Called after every receiver read, after every
+    // close, and on each periodic tick.
+    //
+    // Event-driven, not tick-driven. Routing position through the 500 ms tick
+    // added up to half a second of latency (~14 m at 100 km/h) and left a
+    // window in which a receiver could hang up while the published snapshot
+    // went on asserting its fix with serial_ok true -- a dead receiver's last
+    // position served as current. Both found by review. Calling it from the
+    // read and close paths closes the window to zero and restores the
+    // pre-rewrite latency.
+    auto publish = [&](int64_t t) {
+        primary.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
+        fallback.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
+
+        SelectInputs si;
+        si.primary_open     = primary.src.fd() >= 0;
+        si.primary_has_fix  = primary.store.current().has_fix;
+        si.fallback_open    = fallback.src.fd() >= 0;
+        si.fallback_has_fix = fallback.store.current().has_fix;
+
+        const PositionPick pick = select_position(si);
+        if (pick != selected) {
+            std::fprintf(stderr, "[wbr-gpsd] position now from %s\n",
+                         pick == PositionPick::Primary  ? (primary.open_source.empty()
+                                                           ? "unidentified receiver"
+                                                           : primary.open_source.c_str())
+                         : pick == PositionPick::Fallback ? fallback.open_source.c_str()
+                         : "(nothing)");
+            selected = pick;
         }
-        // Fresh store for the next probe. Without this a has_fix left by a
-        // previous candidate would promote the next one on sight.
-        probe_store = StateStore{};
+
+        const Receiver* r = pick == PositionPick::Primary  ? &primary
+                          : pick == PositionPick::Fallback ? &fallback
+                          : nullptr;
+        if (!r) {
+            store.invalidate_position("");
+        } else if (r->store.current().has_fix) {
+            // Position and label move as one unit, always.
+            store.adopt_position(r->store.current(), r->open_source);
+        } else {
+            // Selected, but it has no fix. Do NOT adopt: its store still
+            // holds the coordinates it had before going blind (retained by
+            // contract), and publishing those under a source change makes the
+            // position jump BACKWARDS to a stale point -- at tick rate, if
+            // the two receivers' fix states alternate. Review traced it. Name
+            // the receiver, report no fix, publish no coordinates.
+            store.invalidate_position(r->open_source);
+        }
+        store.set_serial_ok(si.primary_open || si.fallback_open);
     };
 
     auto close_hid = [&](const char* why) {
@@ -357,50 +416,62 @@ int main(int argc, char** argv)
                 continue;
             }
 
-            if (serial.fd() >= 0 && fd == serial.fd()) {
-                // The hangup check belongs here, on the serial fd, and not
-                // only on client fds.
-                //
-                // On a tty, read() returning 0 does NOT mean EOF. Measured on
-                // a live pty and again on one whose master had been closed:
-                //     idle pty    read()=0 errno=0
-                //     master gone read()=0 errno=0  revents=0x19
-                // Identical. SerialSource::on_readable() is right to treat 0
-                // as "drained", which leaves EPOLLHUP/EPOLLERR as the only
-                // thing that separates a device that was unplugged from one
-                // that simply has nothing to say. Without this branch the
-                // daemon would go on reporting serial_ok=true forever after
-                // an unplug -- a confident wrong answer, which is exactly the
-                // failure mode this daemon exists to remove.
-                //
-                // Tested before EPOLLIN because a hangup raises both at once:
-                // 0x19 above is POLLHUP|POLLERR|POLLIN.
-                if (ev & (EPOLLHUP | EPOLLERR)) {
-                    close_serial("hangup");
-                } else if (ev & EPOLLIN) {
-                    const bool alive = serial.on_readable(
-                        store, now,
-                        [&](const std::string& line) {
-                            server.broadcast_nmea(line, now_unix_ms());
-                        });
-                    if (!alive) close_serial("read error");
+            // Either receiver. The hangup check belongs here, on the
+            // serial fd, and not only on client fds.
+            //
+            // On a tty, read() returning 0 does NOT mean EOF. Measured on a
+            // live pty and again on one whose master had been closed:
+            //     idle pty    read()=0 errno=0
+            //     master gone read()=0 errno=0  revents=0x19
+            // Identical. SerialSource::on_readable() is right to treat 0 as
+            // "drained", which leaves EPOLLHUP/EPOLLERR as the only thing
+            // separating a device that was unplugged from one that simply has
+            // nothing to say. Without this the daemon would report a receiver
+            // as healthy forever after an unplug -- a confident wrong answer.
+            //
+            // Tested before EPOLLIN because a hangup raises both at once:
+            // 0x19 above is POLLHUP|POLLERR|POLLIN.
+            {
+                Receiver* r = nullptr;
+                PositionPick role = PositionPick::None;
+                if (primary.src.fd() >= 0 && fd == primary.src.fd()) {
+                    r = &primary; role = PositionPick::Primary;
+                } else if (fallback.src.fd() >= 0 && fd == fallback.src.fd()) {
+                    r = &fallback; role = PositionPick::Fallback;
                 }
-                continue;
-            }
-
-            if (probe.fd() >= 0 && fd == probe.fd()) {
-                // Same hangup reasoning as the serial fd below. A probe whose
-                // device was yanked must be dropped, not waited on.
-                if (ev & (EPOLLHUP | EPOLLERR)) {
-                    close_probe("hangup");
-                } else if (ev & EPOLLIN) {
-                    // No on_line callback: the probe's sentences never reach
-                    // raw subscribers. See the comment where probe is declared.
-                    const bool alive = probe.on_readable(
-                        probe_store, now, [](const std::string&) {});
-                    if (!alive) close_probe("read error");
+                if (r) {
+                    if (ev & (EPOLLHUP | EPOLLERR)) {
+                        close_receiver(*r, "hangup");
+                    } else if (ev & EPOLLIN) {
+                        // WHICH RECEIVER FEEDS THE RAW STREAM.
+                        //
+                        // The primary whenever it is OPEN -- attachment, not
+                        // fix state. Gating on the selected receiver instead
+                        // spliced two receivers into gps_capture's single
+                        // file roughly once a second under marginal sky,
+                        // because has_fix flips at the GGA rate while
+                        // attachment changes only on a replug. A capture that
+                        // teleports between a vehicle and a desk looks valid
+                        // and describes nothing. Found by review.
+                        //
+                        // Every line now carries its source as well, so even
+                        // the rare switch on a replug is recoverable rather
+                        // than silent.
+                        const bool is_capture_source =
+                            (primary.src.fd() >= 0) ? (r == &primary) : (r == &fallback);
+                        const std::string src = r->open_source;
+                        const bool alive = r->src.on_readable(
+                            r->store, now,
+                            [&](const std::string& line) {
+                                if (is_capture_source)
+                                    server.broadcast_nmea(line, now_unix_ms(), src);
+                            });
+                        if (!alive) close_receiver(*r, "read error");
+                        // Event-driven publish: no tick-rate latency.
+                        publish(now);
+                    }
+                    continue;
                 }
-                continue;
             }
 
             if (hid.fd() >= 0 && fd == hid.fd()) {
@@ -443,15 +514,6 @@ int main(int argc, char** argv)
         if (now - last_periodic_ms >= kPeriodicMs) {
             last_periodic_ms = now;
 
-            // Staleness FIRST, before anything reads has_fix this tick.
-            // The promotion test below consults probe_store.has_fix, and
-            // sweeping afterwards left a one-tick window in which a fix that
-            // had already aged past stale_ms could still promote a candidate.
-            // Raised by review as latent rather than reachable; moved anyway,
-            // because "the check happens to run before it can go stale" is
-            // not a property worth depending on.
-            store.mark_fix_stale_if_older_than(now, opt.stale_ms);
-            probe_store.mark_fix_stale_if_older_than(now, opt.stale_ms);
 
             // Presence is its own signal, deliberately independent of whether
             // we managed to open the port. "It is plugged in but I cannot
@@ -476,88 +538,76 @@ int main(int argc, char** argv)
             // Only when the path was not pinned with --serial. An explicit
             // path is an instruction, not a preference, and must not be
             // second-guessed.
-            // --- handover ---------------------------------------------------
+            // --- receivers: keep both open, then choose -----------------
             //
-            // The decision is decide_handover() (pure, unit-tested in
-            // tests/test_handover.cpp); everything below it is the doing --
-            // fds, epoll, retry schedules -- which stays here. ONE by-id scan
-            // feeds both the decision and the reopen path below, closing a
-            // narrow TOCTOU in which a device appearing between two scans in
-            // the same tick could be opened under the other scan's label.
-            std::string want_src;
-            const std::string want =
-                opt.serial_path.empty() ? find_position_serial(&want_src) : std::string();
+            // One by-id scan per tick feeds everything below.
+            std::string primary_path, fallback_path;
+            const char* primary_src_hint  = kPositionSourceUBlox;
+            if (opt.serial_path.empty()) {
+                primary_path  = find_ublox_serial();
+                fallback_path = find_leo_bodnar_serial();
+                if (primary_path.empty() && fallback_path.empty()) {
+                    // NO by-id ENTRIES AT ALL. Not the same as "no receiver":
+                    // a device without ID_SERIAL, a container, or an image
+                    // without the by-id udev rules gives an empty directory
+                    // while /dev/gpsdo works perfectly. The single-receiver
+                    // version fell back to the compiled-in path here; losing
+                    // that in the rewrite meant the daemon opened nothing and
+                    // published nothing on such a machine, forever. Found by
+                    // review. The device cannot be identified this way, so
+                    // its source stays unknown rather than guessed.
+                    primary_path     = kDefaultSerialPath;
+                    primary_src_hint = "";
+                }
+            } else {
+                // --serial pins one device: exactly one receiver, no second
+                // port. Classified ONCE, below, at open.
+                primary_path     = opt.serial_path;
+                primary_src_hint = nullptr;      // means "classify the path"
+            }
 
-            HandoverInputs hi;
-            hi.serial_pinned = !opt.serial_path.empty();
-            hi.serial_open   = serial.fd() >= 0;
-            hi.serial_path   = serial.path();
-            hi.probe_open    = probe.fd() >= 0;
-            hi.probe_path    = probe.path();
-            hi.probe_has_fix = probe_store.current().has_fix;
-            hi.want_path     = want;
-            hi.want_src      = want_src;
+            auto service = [&](Receiver& r, const std::string& path, const char* src_hint) {
+                if (path.empty()) {
+                    if (r.src.fd() >= 0) close_receiver(r, "device no longer present");
+                    return;
+                }
+                if (r.src.fd() >= 0 && r.src.path() != path) {
+                    close_receiver(r, "device path changed");
+                }
+                if (r.src.fd() >= 0 || !r.src.should_retry(now)) return;
 
-            const HandoverDecision hd = decide_handover(hi);
-            switch (hd.action) {
-            case HandoverAction::None:
-                break;
-
-            case HandoverAction::CloseProbe:
-                close_probe(hd.reason);
-                break;
-
-            case HandoverAction::OpenProbe:
-                close_probe(hd.reason);
-                probe.set_path(hd.target_path);
-                if (!probe.open_device()) {
-                    // Not fatal -- the incumbent is still serving, and this
-                    // block runs again next tick. But it must not be SILENT:
-                    // a preferred receiver that can never be opened would
-                    // otherwise mean the promised "will switch when it has a
-                    // fix" never happens and nothing says why. Logged once
-                    // per outage, like the serial path.
-                    const int err = errno;
-                    probe.close_device();
-                    if (!probe_fail_logged) {
-                        std::fprintf(stderr, "[wbr-gpsd] probe %s unavailable: %s\n",
-                                     hd.target_path.c_str(), std::strerror(err));
-                        probe_fail_logged = true;
+                r.src.set_path(path);
+                if (!r.src.open_device()) {
+                    const int err = errno;      // before anything can clobber it
+                    r.src.note_retry(now);
+                    if (!r.fail_logged) {
+                        std::fprintf(stderr, "[wbr-gpsd] %s unavailable at %s: %s\n",
+                                     r.role, path.c_str(), std::strerror(err));
+                        r.fail_logged = true;
                     }
-                } else if (!epoll_add(ep, probe.fd(), EPOLLIN)) {
+                } else if (!epoll_add(ep, r.src.fd(), EPOLLIN)) {
                     // Mandatory: an un-polled open port is held exclusively
                     // with nothing ever reading from it.
-                    probe.close_device();
+                    r.src.close_device();
+                    r.src.note_retry(now);
                 } else {
-                    probe_fail_logged = false;
-                    std::fprintf(stderr,
-                                 "[wbr-gpsd] probing %s (%s) -- will switch when it has a fix\n",
-                                 hd.target_src.c_str(), hd.target_path.c_str());
+                    r.fail_logged = false;
+                    // Decided once, here, and then left alone for as long as
+                    // this fd lives. src_hint == nullptr means the path was
+                    // pinned and must be classified; the directory scan that
+                    // costs happens on open, not on every tick.
+                    r.open_source = src_hint ? std::string(src_hint)
+                                             : classify_position_path(path);
+                    std::fprintf(stderr, "[wbr-gpsd] %s open: %s (%s) @ %d\n",
+                                 r.role, path.c_str(),
+                                 r.open_source.empty() ? "unidentified" : r.open_source.c_str(),
+                                 opt.baud);
                 }
-                break;
+            };
+            service(primary, primary_path, primary_src_hint);
+            if (opt.serial_path.empty()) service(fallback, fallback_path, kPositionSourceLeoBodnar);
 
-            case HandoverAction::PromoteProbe:
-                std::fprintf(stderr, "[wbr-gpsd] promoting %s: %s\n",
-                             hd.target_path.c_str(), hd.reason);
-                // Carry the fix across BEFORE releasing the probe. This is
-                // the whole point of having probed: the candidate has already
-                // proved it has a position, so publish that position under
-                // its own name and the handover has no window. Discarding it
-                // here -- which an earlier version did -- left the
-                // incumbent's coordinates on the wire under the new label.
-                store.adopt_position(probe_store.current(), hd.target_src);
-                close_probe("promoted");
-                // Deliberately NOT close_serial(): that invalidates the
-                // position, throwing away the fix just adopted. Only the fd
-                // and the port flag go. Guarded because promotion no longer
-                // requires an incumbent to exist.
-                if (serial.fd() >= 0) {
-                    epoll_drop(ep, serial.fd());
-                    serial.close_device();
-                }
-                store.set_serial_ok(false);
-                break;
-            }
+            publish(now);
 
             // Bring the listener back after a hard accept failure. If the
             // condition has not cleared, the next accept fails again and
@@ -569,65 +619,6 @@ int main(int argc, char** argv)
                     std::fprintf(stderr, "[wbr-gpsd] accepting connections again\n");
                 } else {
                     listener_resume_ms = now + kAcceptBackoffMs;
-                }
-            }
-
-            if (serial.fd() < 0 && serial.should_retry(now)) {
-                std::string path = opt.serial_path;
-                std::string path_src;
-                if (path.empty()) {
-                    // Reuses this tick's single scan (see the handover block).
-                    path = want; path_src = want_src;
-                    // Nothing in by-id: fall back to the compiled-in device
-                    // path and leave path_src empty. An unidentified port is
-                    // reported as an unknown source rather than assumed to be
-                    // the survey receiver.
-                    if (path.empty()) path = kDefaultSerialPath;
-                } else {
-                    // Pinned with --serial. Still worth identifying: the
-                    // operator pinning a path is no reason to deny consumers
-                    // position_source, and a pinned u-blox previously reported
-                    // "" -- which Snapshot::position_source defines as "do not
-                    // trust as a survey fix", so a compliant consumer threw
-                    // away perfectly good survey data.
-                    path_src = classify_position_path(path);
-                }
-                serial.set_path(path);
-                // The two failures are handled apart so that each reports its
-                // own reason. Sharing one branch meant reading errno after
-                // epoll_add() had already called strerror(), which is allowed
-                // to clobber it -- so a registration failure could be
-                // reported with the wrong cause.
-                if (!serial.open_device()) {
-                    const int err = errno;      // captured before anything else runs
-                    store.set_serial_ok(false);
-                    serial.note_retry(now);
-                    if (!serial_fail_logged) {
-                        std::fprintf(stderr, "[wbr-gpsd] serial %s unavailable: %s\n",
-                                     path.c_str(), std::strerror(err));
-                        serial_fail_logged = true;
-                    }
-                } else if (!epoll_add(ep, serial.fd(), EPOLLIN)) {
-                    // epoll_add has already logged the reason. Closing is
-                    // mandatory: otherwise we hold the port exclusively with
-                    // nothing on earth ever reading from it.
-                    serial.close_device();
-                    store.set_serial_ok(false);
-                    serial.note_retry(now);
-                } else {
-                    store.set_serial_ok(true);
-                    // Changing the label without changing the data is the bug
-                    // review caught. If this is the same receiver as before
-                    // (a transient reopen) its position is still its own and
-                    // stays. If it is a DIFFERENT receiver, it has not sent a
-                    // sentence yet, so there is no position of its own to
-                    // report -- and the previous one must not be relabelled.
-                    // A promotion has already adopted the probe's fix, which
-                    // lands here as "same source" and is therefore preserved.
-                    store.set_position_source(path_src);
-                    serial_fail_logged = false;
-                    std::fprintf(stderr, "[wbr-gpsd] serial open: %s @ %d\n",
-                                 path.c_str(), opt.baud);
                 }
             }
 
@@ -677,12 +668,17 @@ int main(int argc, char** argv)
         // Everything queued this pass -- HELLOs, request replies, NMEA
         // passthrough, the FIX above -- is written here, and EPOLLOUT is
         // armed only for whoever could not take it all.
+        if (republish_after_close) {
+            republish_after_close = false;
+            publish(now_mono_ms());
+        }
+
         clients.sync_all();
     }
 
     std::fprintf(stderr, "[wbr-gpsd] shutting down\n");
-    serial.close_device();
-    probe.close_device();
+    primary.src.close_device();
+    fallback.src.close_device();
     hid.close_device();
     server.shutdown();          // closes clients and the listener, unlinks the
                                 // socket, releases the singleton lock

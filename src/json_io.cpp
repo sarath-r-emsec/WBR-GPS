@@ -70,11 +70,13 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
     return std::string(buf, (size_t)n);
 }
 
-std::string nmea_to_json(const std::string& raw, int64_t t_unix_ms, uint64_t dropped)
+std::string nmea_to_json(const std::string& raw, int64_t t_unix_ms, uint64_t dropped,
+                         const std::string& source)
 {
     return "{\"class\":\"NMEA\",\"raw\":\"" + escape(raw) +
            "\",\"t_unix_ms\":" + std::to_string(t_unix_ms) +
-           ",\"dropped\":" + std::to_string(dropped) + "}";
+           ",\"dropped\":" + std::to_string(dropped) +
+           ",\"source\":\"" + escape(source) + "\"}";
 }
 
 bool json_get_string(const std::string& js, const char* key, std::string& out)

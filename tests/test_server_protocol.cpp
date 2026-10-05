@@ -162,7 +162,7 @@ static void test_nmea_subscription_is_opt_in()
     srv.flush_client(s);
     read_line(c);                       // immediate snapshot
 
-    srv.broadcast_nmea("$GNGGA,1,2*6F", 1000);
+    srv.broadcast_nmea("$GNGGA,1,2*6F", 1000, "");
     ASSERT_EQ(srv.pending_bytes(s), (size_t)0);
 
     ::close(c);
@@ -197,7 +197,7 @@ static void test_unwatch_stops_pushes()
     ASSERT_EQ(srv.pending_bytes(s), (size_t)0);   // unwatch is silent
 
     srv.broadcast_fix(st, 3000);
-    srv.broadcast_nmea("$GNGGA,1,2*6F", 3000);
+    srv.broadcast_nmea("$GNGGA,1,2*6F", 3000, "");
     ASSERT_EQ(srv.pending_bytes(s), (size_t)0);
 
     ::close(c);

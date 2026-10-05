@@ -35,7 +35,13 @@ struct Snapshot {
     // Which receiver supplies POSITION is a separate question -- see
     // position_source below.
     bool device_present = false;  // a Leo Bodnar is attached to USB at all
-    bool serial_ok      = false;  // the daemon currently holds the serial port
+    // At least ONE receiver's port is held -- not necessarily the one
+    // supplying position, and not a promise that it has a fix. With two
+    // receivers attached this cannot distinguish "both healthy" from "the
+    // survey receiver is gone and I am running on the bench GPSDO"; read
+    // position_source for that. Widened from "the serial port" when the
+    // daemon began holding both receivers at once.
+    bool serial_ok      = false;
     bool hid_ok         = false;  // the daemon currently holds the hidraw device
     bool service_ok     = false;  // client-side only: a live daemon connection
 

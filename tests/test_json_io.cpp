@@ -78,7 +78,7 @@ static void test_class_field()
 
 static void test_nmea_message()
 {
-    const std::string js = wbr_gps::nmea_to_json("$GNGGA,1,2*6F", 1756701234567LL, 3);
+    const std::string js = wbr_gps::nmea_to_json("$GNGGA,1,2*6F", 1756701234567LL, 3, "");
     std::string cls, raw;
     ASSERT_TRUE(wbr_gps::json_get_string(js, "class", cls));
     ASSERT_STREQ(cls, "NMEA");
@@ -91,7 +91,7 @@ static void test_nmea_message()
 static void test_string_escaping()
 {
     // A raw sentence containing a quote or backslash must not break framing.
-    const std::string js = wbr_gps::nmea_to_json("$GN\"A\\B", 0, 0);
+    const std::string js = wbr_gps::nmea_to_json("$GN\"A\\B", 0, 0, "");
     std::string raw;
     ASSERT_TRUE(wbr_gps::json_get_string(js, "raw", raw));
     ASSERT_STREQ(raw, "$GN\"A\\B");
@@ -107,7 +107,7 @@ static void test_high_byte_filtering()
     input += "data";
     input += (char)0xFF;  // high byte
 
-    const std::string js = wbr_gps::nmea_to_json(input, 0, 0);
+    const std::string js = wbr_gps::nmea_to_json(input, 0, 0, "");
     std::string raw;
     ASSERT_TRUE(wbr_gps::json_get_string(js, "raw", raw));
 
