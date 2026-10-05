@@ -46,14 +46,15 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
     const double alt_m = std::isfinite(s.alt_m) ? s.alt_m : 0.0;
     const double speed_kph = std::isfinite(s.speed_kph) ? s.speed_kph : 0.0;
 
-    char buf[768];
+    char buf[896];   // grew when position_source was added; snprintf result is checked below
     const int n = snprintf(buf, sizeof buf,
         "{\"class\":\"FIX\",\"seq\":%llu,"
         "\"device_present\":%s,\"serial_ok\":%s,\"hid_ok\":%s,"
         "\"gpsdo_locked\":%s,"
         "\"has_fix\":%s,\"fix_quality\":%d,\"satellites\":%d,\"hdop\":%.2f,"
         "\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.2f,\"speed_kph\":%.3f,"
-        "\"time_utc\":\"%s\",\"fix_age_ms\":%lld}",
+        "\"time_utc\":\"%s\",\"fix_age_ms\":%lld,"
+        "\"position_source\":\"%s\"}",
         (unsigned long long)s.seq,
         s.device_present ? "true" : "false",
         s.serial_ok      ? "true" : "false",
@@ -63,7 +64,8 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
         s.fix_quality, s.satellites, hdop,
         lat, lon, alt_m, speed_kph,
         escape(s.time_utc).c_str(),
-        (long long)age);
+        (long long)age,
+        escape(s.position_source).c_str());
     if (n < 0 || n >= (int)sizeof buf) return "{\"class\":\"ERROR\",\"msg\":\"encode failed\"}";
     return std::string(buf, (size_t)n);
 }
@@ -147,6 +149,10 @@ bool snapshot_from_json(const std::string& line, Snapshot& out)
     if (json_get_double(line, "alt_m",     d)) s.alt_m     = d;
     if (json_get_double(line, "speed_kph", d)) s.speed_kph = d;
     json_get_string(line, "time_utc", s.time_utc);
+    // Absent from a peer older than the two-receiver change. Left empty, which
+    // Snapshot::position_source documents as "do not trust as a survey fix" --
+    // the safe reading, not a guess that it was the survey receiver.
+    json_get_string(line, "position_source", s.position_source);
     if (json_get_int64(line, "fix_age_ms", i)) s.fix_age_ms = i;
 
     out = s;

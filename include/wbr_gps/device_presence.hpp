@@ -11,6 +11,39 @@ std::string scan_by_id_for(const char* dir, const char* needle);
 // Full path to the Leo Bodnar serial device via /dev/serial/by-id, or "".
 std::string find_leo_bodnar_serial();
 
+// Full path to the u-blox GNSS receiver (the SparkFun survey board) via
+// /dev/serial/by-id, or "". SparkFun GNSS boards carry u-blox silicon and
+// enumerate as "u-blox AG - www.u-blox.com - u-blox GNSS receiver"
+// (1546:01a9), so the by-id name is matched rather than the vendor string
+// "SparkFun", which never appears.
+std::string find_ublox_serial();
+
+// WHICH RECEIVER SUPPLIES POSITION
+//
+// Two receivers, different jobs. The Leo Bodnar is a GPSDO: it is bolted to
+// the bench, always connected, and its reason for existing is the 10 MHz
+// reference and the clock-lock signal. The SparkFun is a survey receiver,
+// plugged in for a moving test, and it is the one whose position is worth
+// recording.
+//
+// So position prefers the u-blox and falls back to the Leo Bodnar. The
+// fallback is deliberate -- a drive test that loses its survey receiver
+// should keep reporting SOMETHING -- but it is never silent: the snapshot
+// carries kPositionSourceUBlox or kPositionSourceLeoBodnar so a consumer can
+// tell a real track point from a bench reading. Recording a fallback position
+// as though it were a survey fix would put the office coordinates into a CSV
+// of a moving vehicle, which is the confidently-wrong failure this project
+// exists to remove.
+//
+// Returns "" when neither is attached. `source_out`, if given, receives the
+// matching kPositionSource* name, or "" alongside an empty path.
+std::string find_position_serial(std::string* source_out);
+
+// As above but against an arbitrary directory, so the preference ordering is
+// testable without real hardware attached. find_position_serial() is this
+// with dir = /dev/serial/by-id.
+std::string find_position_serial_in(const char* dir, std::string* source_out);
+
 // Is a Leo Bodnar attached to USB at all? This is the ref-present signal that
 // replaces leo_bodnar_usb_present() in WBR-GSM/gps_source.h, used by
 // gsm_monitor.cpp:772 to auto-select the SDR's 10 MHz external reference.

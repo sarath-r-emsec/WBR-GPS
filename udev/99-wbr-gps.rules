@@ -14,3 +14,22 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444", SYMLINK+="g
 #    existing /etc/udev/rules.d/99-leobodnar.rules, which sets MODE 0666 for
 #    all of vendor 1dd2; 0660 with a group is tighter and sufficient.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1dd2", GROUP="dialout", MODE="0660"
+
+# ---------------------------------------------------------------------------
+# SparkFun GNSS survey receiver (u-blox silicon, 1546:01a9).
+#
+# The Leo Bodnar is the bench GPSDO; this is the receiver that goes in the
+# vehicle, and wbr-gpsd prefers it for position whenever it is attached.
+#
+# It needs the SAME ModemManager suppression as the GPSDO, for the same
+# reason: MM probes every new serial device by WRITING AT command strings at
+# it. That is the fifth uninvited reader described in README.md, and it
+# corrupts NMEA on hotplug. The rule above covers vendor 1dd2 only, so
+# without this one the survey receiver is left exposed to exactly the bug
+# this project removed.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1546", ATTRS{idProduct}=="01a9", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Stable symlink and dialout access, mirroring /dev/gpsdo. wbr-gpsd finds the
+# receiver by scanning /dev/serial/by-id and does not depend on this symlink,
+# but it makes the device identifiable by hand without decoding a by-id name.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1546", ATTRS{idProduct}=="01a9", SYMLINK+="gnss", GROUP="dialout", MODE="0660"

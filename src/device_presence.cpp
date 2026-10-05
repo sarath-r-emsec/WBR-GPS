@@ -1,5 +1,7 @@
 #include "wbr_gps/device_presence.hpp"
 
+#include "wbr_gps/gps_types.hpp"   // kPositionSource*
+
 #include <algorithm>
 #include <cctype>
 #include <dirent.h>
@@ -47,6 +49,37 @@ std::string find_leo_bodnar_serial()
 bool leo_bodnar_present()
 {
     return !find_leo_bodnar_serial().empty();
+}
+
+std::string find_ublox_serial()
+{
+    // "u-blox" as it appears in the by-id name. scan_by_id_for() upcases both
+    // sides, so hyphen/underscore is the only spelling risk; udev renders the
+    // USB manufacturer string's spaces as underscores but leaves the hyphen in
+    // "u-blox" alone. Verified against the attached board:
+    //   usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00
+    return scan_by_id_for(kByIdDir, "u-blox");
+}
+
+std::string find_position_serial_in(const char* dir, std::string* source_out)
+{
+    std::string path = scan_by_id_for(dir, "u-blox");
+    if (!path.empty()) {
+        if (source_out) *source_out = kPositionSourceUBlox;
+        return path;
+    }
+    path = scan_by_id_for(dir, "Leo_Bodnar");
+    if (!path.empty()) {
+        if (source_out) *source_out = kPositionSourceLeoBodnar;
+        return path;
+    }
+    if (source_out) source_out->clear();
+    return "";
+}
+
+std::string find_position_serial(std::string* source_out)
+{
+    return find_position_serial_in(kByIdDir, source_out);
 }
 
 } // namespace wbr_gps
