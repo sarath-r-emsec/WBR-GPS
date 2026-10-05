@@ -131,8 +131,67 @@ static void test_bad_coords_rejected_at_parser()
     ASSERT_FALSE(st.current().has_fix);
 }
 
+// --- position and its label move together ----------------------------------
+// Regression tests for a shipped defect: position_source was relabelled on a
+// source change while lat/lon were retained from the PREVIOUS receiver, so a
+// snapshot read "has_fix=true, lat=<bench>, position_source=u-blox" -- a row
+// that passes the very filter position_source exists to provide.
+
+static void test_invalidate_position_clears_the_fix_with_the_label()
+{
+    wbr_gps::StateStore st;
+    st.apply_nmea("$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,1.2,900.0,M,,M,,*XX",
+                  1000);
+    // Whatever the parser made of that, now relabel to a source that has told
+    // us nothing. The position must not survive the relabel.
+    st.invalidate_position(wbr_gps::kPositionSourceUBlox);
+    const wbr_gps::Snapshot& a = st.current();
+    ASSERT_TRUE(a.position_source == wbr_gps::kPositionSourceUBlox);
+    ASSERT_TRUE(!a.has_fix);
+    ASSERT_TRUE(a.lat == 0.0);
+    ASSERT_TRUE(a.lon == 0.0);
+    ASSERT_TRUE(a.satellites == 0);
+    ASSERT_TRUE(a.fix_quality == 0);
+}
+
+static void test_adopt_position_takes_data_and_label_as_one()
+{
+    wbr_gps::Snapshot from;
+    from.has_fix     = true;
+    from.lat         = 13.5;
+    from.lon         = 77.5;
+    from.satellites  = 9;
+    from.fix_quality = 1;
+    from.fix_mono_ms = 4242;
+
+    wbr_gps::StateStore st;
+    st.adopt_position(from, wbr_gps::kPositionSourceUBlox);
+    const wbr_gps::Snapshot& a = st.current();
+    // The point of adopting rather than relabelling: the new source arrives
+    // WITH its own verified position, so the handover has no window.
+    ASSERT_TRUE(a.position_source == wbr_gps::kPositionSourceUBlox);
+    ASSERT_TRUE(a.has_fix);
+    ASSERT_TRUE(a.lat == 13.5);
+    ASSERT_TRUE(a.lon == 77.5);
+    ASSERT_TRUE(a.satellites == 9);
+}
+
+static void test_position_source_change_advances_seq()
+{
+    wbr_gps::StateStore st;
+    const uint64_t s0 = st.seq();
+    st.set_position_source(wbr_gps::kPositionSourceLeoBodnar);
+    ASSERT_TRUE(st.seq() > s0);
+    const uint64_t s1 = st.seq();
+    st.set_position_source(wbr_gps::kPositionSourceLeoBodnar);   // same value
+    ASSERT_TRUE(st.seq() == s1);                                 // no-op
+}
+
 static void run_tests()
 {
+    test_invalidate_position_clears_the_fix_with_the_label();
+    test_adopt_position_takes_data_and_label_as_one();
+    test_position_source_change_advances_seq();
     test_seq_advances_only_on_change();
     test_health_flags_independent();
     test_health_change_advances_seq();

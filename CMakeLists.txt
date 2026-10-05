@@ -27,6 +27,7 @@ add_library(wbr_gps_core STATIC
   src/state_store.cpp
   src/serial_source.cpp
   src/device_presence.cpp
+  src/handover.cpp
   src/hid_source.cpp
   src/server.cpp
   src/client.cpp
@@ -63,6 +64,11 @@ add_executable(test_device_presence tests/test_device_presence.cpp)
 target_include_directories(test_device_presence PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(test_device_presence PRIVATE wbr_gps_core)
 add_test(NAME device_presence COMMAND test_device_presence)
+
+add_executable(test_handover tests/test_handover.cpp)
+target_include_directories(test_handover PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_handover PRIVATE wbr_gps_core)
+add_test(NAME handover COMMAND test_handover)
 
 add_executable(test_hid_source tests/test_hid_source.cpp)
 target_include_directories(test_hid_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

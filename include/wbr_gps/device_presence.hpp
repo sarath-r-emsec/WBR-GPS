@@ -44,6 +44,20 @@ std::string find_position_serial(std::string* source_out);
 // with dir = /dev/serial/by-id.
 std::string find_position_serial_in(const char* dir, std::string* source_out);
 
+// Classify an EXPLICIT device path (from --serial) against the known
+// receivers, returning a kPositionSource* name or "" if it is neither.
+//
+// Without this, pinning --serial cost the caller position_source entirely:
+// path_src was only ever assigned on the auto-discovery branch, so a daemon
+// pinned to the u-blox's own by-id path served real survey fixes labelled
+// "" -- and Snapshot::position_source tells consumers to treat "" as "do not
+// trust this as a survey fix", so a compliant one would discard every row.
+// Found by review and reproduced before fixing.
+//
+// Resolves symlinks on both sides, because --serial is equally likely to be
+// given as /dev/ttyACM1 or as the /dev/serial/by-id symlink to it.
+std::string classify_position_path(const std::string& path);
+
 // Is a Leo Bodnar attached to USB at all? This is the ref-present signal that
 // replaces leo_bodnar_usb_present() in WBR-GSM/gps_source.h, used by
 // gsm_monitor.cpp:772 to auto-select the SDR's 10 MHz external reference.
