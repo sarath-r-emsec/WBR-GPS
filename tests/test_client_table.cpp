@@ -148,7 +148,7 @@ void epollout_is_armed_while_bytes_are_pending()
     // sync() that owns the registration, so testing wants_write() without one
     // in between would be asking the wrong object.
     for (int i = 0; i < 400; ++i) {
-        f.server.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,-86.3,M,,*6F", 0);
+        f.server.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,-86.3,M,,*6F", 0, "");
         clients.sync(fd);
         if (f.server.wants_write(fd)) break;
     }

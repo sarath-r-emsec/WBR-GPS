@@ -45,6 +45,29 @@ void StateStore::set_position_source(const std::string& v)
 
 void StateStore::adopt_position(const Snapshot& from, const std::string& source)
 {
+    // No-op when nothing actually changed, like every other setter here.
+    //
+    // The double comparisons are exact on purpose, NOT sloppy: both sides
+    // originate from the same parsed NMEA text, so "unchanged" means
+    // bit-identical. An epsilon compare here would suppress real movement.
+    // Without this guard seq advanced on every periodic tick -- adopt is now
+    // called unconditionally, twice a second -- so `changed = seq != last_seq`
+    // in main() was always true and every client got a FIX line at the tick
+    // rate whether or not anything had moved. seq is a change counter, and
+    // clients use it as one; it must not become a clock.
+    if (snap_.position_source == source &&
+        snap_.has_fix     == from.has_fix     &&
+        snap_.fix_quality == from.fix_quality &&
+        snap_.satellites  == from.satellites  &&
+        snap_.hdop        == from.hdop        &&
+        snap_.lat         == from.lat         &&
+        snap_.lon         == from.lon         &&
+        snap_.alt_m       == from.alt_m       &&
+        snap_.speed_kph   == from.speed_kph   &&
+        snap_.time_utc    == from.time_utc    &&
+        snap_.fix_mono_ms == from.fix_mono_ms) {
+        return;
+    }
     snap_.has_fix     = from.has_fix;
     snap_.fix_quality = from.fix_quality;
     snap_.satellites  = from.satellites;
@@ -61,6 +84,18 @@ void StateStore::adopt_position(const Snapshot& from, const std::string& source)
 
 void StateStore::invalidate_position(const std::string& source)
 {
+    // Same no-op guard, same reason: this is called every tick while nothing
+    // is attached, and an already-cleared snapshot must not keep bumping seq.
+    // Every field the clear path below touches must appear here, or a
+    // snapshot that matches a partial guard returns early still carrying the
+    // fields the guard forgot. Review caught hdop/alt_m/speed_kph missing.
+    if (snap_.position_source == source && !snap_.has_fix &&
+        snap_.fix_quality == 0 && snap_.satellites == 0 &&
+        snap_.hdop == 0.0 && snap_.lat == 0.0 && snap_.lon == 0.0 &&
+        snap_.alt_m == 0.0 && snap_.speed_kph == 0.0 &&
+        snap_.time_utc.empty() && snap_.fix_mono_ms == 0) {
+        return;
+    }
     // Zeroed, not retained. A "last known position" is only meaningful while
     // attributed to the receiver that measured it; once the label changes it
     // is worse than nothing.

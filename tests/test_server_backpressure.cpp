@@ -78,8 +78,8 @@ static void test_control_bytes_from_the_device_cannot_break_framing()
     send_line(c, "{\"op\":\"watch\",\"fix\":false,\"nmea\":true}");
     ASSERT_TRUE(srv.on_client_readable(s, st, 1000));
 
-    srv.broadcast_nmea("$GNGGA,1\n{\"class\":\"FIX\",\"lat\":99}\r\n,2*6F", 1000);
-    srv.broadcast_nmea("$GNGGA,ordinary,2*6F", 2000);
+    srv.broadcast_nmea("$GNGGA,1\n{\"class\":\"FIX\",\"lat\":99}\r\n,2*6F", 1000, "");
+    srv.broadcast_nmea("$GNGGA,ordinary,2*6F", 2000, "");
     ASSERT_TRUE(srv.flush_client(s));
 
     std::string got;
@@ -145,7 +145,7 @@ static void test_nmea_overflow_drops_and_counts()
     srv.on_client_readable(s, st, 1000);
 
     for (int i = 0; i < 20000; ++i) {
-        srv.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,,*6F", i);
+        srv.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,,*6F", i, "");
         srv.flush_client(s);
     }
 
@@ -188,7 +188,7 @@ static void test_wire_lines_are_never_spliced()
     bool cap_held = true;
     bool peer_ok  = true;
     for (int i = 0; i < 20000; ++i) {
-        srv.broadcast_nmea(kRaw, i);
+        srv.broadcast_nmea(kRaw, i, "");
         srv.broadcast_fix(st, 1000 + i);
         if (srv.pending_bytes(s) > wbr_gps::Server::kMaxQueueBytes) cap_held = false;
         if (!srv.flush_client(s)) peer_ok = false;
@@ -263,7 +263,7 @@ static void test_queue_cap_holds_across_partial_writes()
 
     size_t worst = 0;
     for (int i = 0; i < 20000; ++i) {
-        srv.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,,*6F", i);
+        srv.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,,*6F", i, "");
         srv.flush_client(s);
         if (srv.pending_bytes(s) > worst) worst = srv.pending_bytes(s);
     }
@@ -301,7 +301,7 @@ static void test_multiple_clients_are_independent()
     std::string fast_got;
     bool slow_ok = true, fast_ok = true;
     for (int i = 0; i < 5000; ++i) {     // slow_c never reads
-        srv.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,,*6F", i);
+        srv.broadcast_nmea("$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,921.8,M,,*6F", i, "");
         srv.broadcast_fix(st, 1000 + i);
         if (!srv.flush_client(slow_s)) slow_ok = false;
         if (!srv.flush_client(fast_s)) fast_ok = false;
@@ -417,11 +417,11 @@ static void test_oversized_message_is_refused_not_queued()
     read_line(c);                        // immediate snapshot
     ASSERT_EQ(srv.pending_bytes(s), (size_t)0);
 
-    srv.broadcast_nmea(std::string(wbr_gps::Server::kMaxQueueBytes + 1000, 'A'), 1000);
+    srv.broadcast_nmea(std::string(wbr_gps::Server::kMaxQueueBytes + 1000, 'A'), 1000, "");
     ASSERT_EQ(srv.pending_bytes(s), (size_t)0);      // refused, not queued
 
     // A normal sentence afterwards still flows, and reports the drop.
-    srv.broadcast_nmea("$GNGGA,1,2*6F", 2000);
+    srv.broadcast_nmea("$GNGGA,1,2*6F", 2000, "");
     ASSERT_TRUE(srv.pending_bytes(s) > 0);
     srv.flush_client(s);
     const std::string line = read_line(c);

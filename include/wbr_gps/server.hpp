@@ -85,7 +85,8 @@ public:
 
     // Enqueue to every subscriber. Never blocks.
     void broadcast_fix(const StateStore& store, int64_t now_mono_ms);
-    void broadcast_nmea(const std::string& raw, int64_t t_unix_ms);
+    void broadcast_nmea(const std::string& raw, int64_t t_unix_ms,
+                        const std::string& source);
 
     // Try to drain one client's queue. Returns false if the peer is gone.
     bool   flush_client(int fd);

@@ -320,7 +320,8 @@ void Server::broadcast_fix_line(const std::string& line)
     }
 }
 
-void Server::broadcast_nmea(const std::string& raw, int64_t t_unix_ms)
+void Server::broadcast_nmea(const std::string& raw, int64_t t_unix_ms,
+                            const std::string& source)
 {
     for (auto& kv : clients_) {
         Client& c = kv.second;
@@ -333,7 +334,7 @@ void Server::broadcast_nmea(const std::string& raw, int64_t t_unix_ms)
         // only thing available to check up here is `raw`, which is the wrong
         // object: raw legitimately carries control bytes that escape() strips,
         // and refusing those sentences would discard valid data.
-        enqueue(c, nmea_to_json(raw, t_unix_ms, c.dropped));
+        enqueue(c, nmea_to_json(raw, t_unix_ms, c.dropped, source));
     }
 }
 

@@ -16,7 +16,13 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms);
 bool snapshot_from_json(const std::string& line, Snapshot& out);
 
 // Emit one NMEA passthrough message as a single line.
-std::string nmea_to_json(const std::string& raw, int64_t t_unix_ms, uint64_t dropped);
+// `source` is the kPositionSource* name of the receiver the sentence came
+// from, or "" if unknown. Additive: a consumer that ignores it behaves as
+// before. It exists because with two receivers attached the raw stream can
+// change which one it carries, and gps_capture writes ONE file -- without a
+// tag, a switch is unannounced and the capture cannot be split apart again.
+std::string nmea_to_json(const std::string& raw, int64_t t_unix_ms, uint64_t dropped,
+                         const std::string& source);
 
 // Minimal scanners for the small fixed message set. They look for the literal
 // "<key>": at the top level; the protocol has no nested objects, so this is
