@@ -16,6 +16,8 @@ namespace wbr_gps {
 
 namespace {
 constexpr const char* kByIdDir = "/dev/serial/by-id";
+// Shared by every scan call site; see the reset below.
+bool g_scan_fail_logged = false;
 
 std::string upper(std::string s)
 {
@@ -34,14 +36,19 @@ std::string scan_by_id_for(const char* dir, const char* needle)
         // receivers are plugged in had nothing to go on. Logged once per
         // outage -- this runs on every periodic tick, so logging every failure
         // would flood the journal. Raised by review.
-        static bool logged = false;
-        if (!logged) {
+        if (!g_scan_fail_logged) {
             std::fprintf(stderr, "[wbr-gps] cannot scan %s: %s\n",
                          dir, std::strerror(errno));
-            logged = true;
+            g_scan_fail_logged = true;
         }
         return "";
     }
+    // Reset on success, so the next failure is reported too. The flag used to
+    // be a function-local static that was never cleared, which made "logged
+    // once per outage" mean once per PROCESS: a by-id directory that failed at
+    // startup, recovered, then failed again hours into a drive test reported
+    // the second failure nowhere at all. Found by review.
+    g_scan_fail_logged = false;
 
     const std::string want = upper(needle);
     std::string result;
@@ -64,6 +71,49 @@ std::string scan_by_id_for(const char* dir, const char* needle)
         }
     }
     ::closedir(d);
+    return result;
+}
+
+bool list_by_id_in(const char* dir, std::vector<std::string>& out)
+{
+    out.clear();
+    DIR* d = ::opendir(dir);
+    if (!d) {
+        if (!g_scan_fail_logged) {
+            std::fprintf(stderr, "[wbr-gps] cannot scan %s: %s\n",
+                         dir, std::strerror(errno));
+            g_scan_fail_logged = true;
+        }
+        return false;                 // NOT the same as "nothing attached"
+    }
+    g_scan_fail_logged = false;
+    struct dirent* ent;
+    while ((ent = ::readdir(d)) != nullptr) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..") continue;
+        out.push_back(std::string(dir) + "/" + name);
+    }
+    ::closedir(d);
+    return true;
+}
+
+bool list_by_id(std::vector<std::string>& out)
+{
+    return list_by_id_in(kByIdDir, out);
+}
+
+std::string match_in_listing(const std::vector<std::string>& entries, const char* needle)
+{
+    const std::string want = upper(needle);
+    std::string result;
+    for (const std::string& e : entries) {
+        if (upper(e).find(want) == std::string::npos) continue;
+        // Lexicographically smallest match, matching scan_by_id_for's order:
+        // readdir order is unstable and some u-blox modules present two
+        // entries for one composite device, which a first-match rule reads as
+        // "the device changed" and churns a port every tick.
+        if (result.empty() || e < result) result = e;
+    }
     return result;
 }
 
