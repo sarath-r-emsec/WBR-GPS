@@ -29,6 +29,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 #include <sys/epoll.h>
 #include <unistd.h>
 
@@ -301,10 +302,18 @@ int main(int argc, char** argv)
     // added up to half a second of latency (~14 m at 100 km/h) and left a
     // window in which a receiver could hang up while the published snapshot
     // went on asserting its fix with serial_ok true -- a dead receiver's last
-    // position served as current. Both found by review. Calling it from the
-    // read and close paths closes the window to zero and restores the
-    // pre-rewrite latency.
+    // position served as current. Both found by review.
+    //
+    // A successful read publishes INLINE, so position latency is ~0. A close
+    // publishes via republish_after_close, drained at the foot of the same
+    // loop iteration -- not literally zero, but bounded by one iteration
+    // rather than by the 500 ms tick. An earlier wording of this comment
+    // claimed "zero" for both; a reviewer was right to object.
     auto publish = [&](int64_t t) {
+        // A fix that stopped arriving stops being a fix. Each receiver's
+        // position is RETAINED so a consumer can still show a last-known
+        // location, but has_fix goes false. Per receiver, before selection
+        // reads has_fix.
         primary.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
         fallback.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
 
@@ -320,7 +329,9 @@ int main(int argc, char** argv)
                          pick == PositionPick::Primary  ? (primary.open_source.empty()
                                                            ? "unidentified receiver"
                                                            : primary.open_source.c_str())
-                         : pick == PositionPick::Fallback ? fallback.open_source.c_str()
+                         : pick == PositionPick::Fallback ? (fallback.open_source.empty()
+                                                           ? "unidentified receiver"
+                                                           : fallback.open_source.c_str())
                          : "(nothing)");
             selected = pick;
         }
@@ -330,17 +341,26 @@ int main(int argc, char** argv)
                           : nullptr;
         if (!r) {
             store.invalidate_position("");
-        } else if (r->store.current().has_fix) {
-            // Position and label move as one unit, always.
-            store.adopt_position(r->store.current(), r->open_source);
         } else {
-            // Selected, but it has no fix. Do NOT adopt: its store still
-            // holds the coordinates it had before going blind (retained by
-            // contract), and publishing those under a source change makes the
-            // position jump BACKWARDS to a stale point -- at tick rate, if
-            // the two receivers' fix states alternate. Review traced it. Name
-            // the receiver, report no fix, publish no coordinates.
-            store.invalidate_position(r->open_source);
+            // Position, label and fix age move as ONE unit, fix or no fix.
+            //
+            // adopt_position copies has_fix, lat/lon and fix_mono_ms from the
+            // receiver's own store, so a receiver that has gone blind keeps
+            // publishing the position IT measured, attributed to ITSELF, with
+            // has_fix false and a real age. That is the retention contract
+            // state_store.hpp and nmea_parser.cpp both promise, and an
+            // earlier version of this branch broke it: it called
+            // invalidate_position(), which zeroes lat/lon and fix_mono_ms, so
+            // a consumer could no longer tell "had a fix 3 s ago at L" from
+            // "never had a fix". Review caught it; the mistake was using a
+            // function meaning "we switched source" for "the same source went
+            // blind".
+            //
+            // The jump-backwards worry that motivated zeroing does not need
+            // zeroing to be safe: coordinates are always attributed to the
+            // receiver that measured them, and has_fix is false, which is the
+            // field consumers are told to check.
+            store.adopt_position(r->store.current(), r->open_source);
         }
         store.set_serial_ok(si.primary_open || si.fallback_open);
     };
@@ -388,6 +408,18 @@ int main(int argc, char** argv)
         const int64_t now = now_mono_ms();
 
         for (int i = 0; i < n; ++i) {
+            // Drain a pending close correction BEFORE dispatching this
+            // event. on_client_readable() answers a `get` straight from the
+            // published store, and epoll can hand us a receiver hangup and a
+            // client request in the SAME batch, in kernel ready-order. With
+            // the drain only at the foot of the loop, a request dispatched
+            // after the close was answered from a store still asserting the
+            // dead receiver's fix. Review traced it.
+            if (republish_after_close) {
+                republish_after_close = false;
+                publish(now);
+            }
+
             const int      fd = evs[i].data.fd;
             const uint32_t ev = evs[i].events;
 
@@ -433,15 +465,25 @@ int main(int argc, char** argv)
             // 0x19 above is POLLHUP|POLLERR|POLLIN.
             {
                 Receiver* r = nullptr;
-                PositionPick role = PositionPick::None;
                 if (primary.src.fd() >= 0 && fd == primary.src.fd()) {
-                    r = &primary; role = PositionPick::Primary;
+                    r = &primary;
                 } else if (fallback.src.fd() >= 0 && fd == fallback.src.fd()) {
-                    r = &fallback; role = PositionPick::Fallback;
+                    r = &fallback;
                 }
                 if (r) {
                     if (ev & (EPOLLHUP | EPOLLERR)) {
                         close_receiver(*r, "hangup");
+                        // Publish HERE, not only via republish_after_close.
+                        // A real unplug raises HUP|ERR|IN together and is
+                        // routed to this branch, so this is the normal path
+                        // for every unplug -- not a corner case. Leaving the
+                        // correction to the drain meant a client `get`
+                        // processed later in this same epoll batch was
+                        // answered from a store still asserting the dead
+                        // receiver's fix, correctly labelled and entirely
+                        // wrong. Found by review after an earlier reviewer
+                        // had passed this code.
+                        publish(now);
                     } else if (ev & EPOLLIN) {
                         // WHICH RECEIVER FEEDS THE RAW STREAM.
                         //
@@ -466,9 +508,17 @@ int main(int argc, char** argv)
                                 if (is_capture_source)
                                     server.broadcast_nmea(line, now_unix_ms(), src);
                             });
-                        if (!alive) close_receiver(*r, "read error");
-                        // Event-driven publish: no tick-rate latency.
-                        publish(now);
+                        if (!alive) {
+                            // close_receiver() sets republish_after_close, so
+                            // the drain at the foot of this loop publishes.
+                            // Publishing inline here as well would simply redo
+                            // the same work -- harmless, since the equality
+                            // guards make it a no-op, but pointless.
+                            close_receiver(*r, "read error");
+                        } else {
+                            // Event-driven publish: no tick-rate latency.
+                            publish(now);
+                        }
                     }
                     continue;
                 }
@@ -519,7 +569,22 @@ int main(int argc, char** argv)
             // we managed to open the port. "It is plugged in but I cannot
             // read it" and "it is not plugged in" are different faults and
             // must stay separately reportable.
-            store.set_device_present(leo_bodnar_present());
+            // ONE listing per tick, feeding device_present, both receiver
+            // paths, and nothing else. Three independent scans could
+            // disagree inside a single tick, and because a failed scan was
+            // indistinguishable from an empty directory, a transient
+            // opendir() failure tore down healthy attached receivers while
+            // the journal said they were gone. Review traced both.
+            //
+            // A FAILED listing changes nothing at all: presence is left as
+            // last known and no receiver is touched. "I could not look" is
+            // not evidence of absence.
+            std::vector<std::string> by_id;
+            const bool scan_ok = list_by_id(by_id);
+            if (scan_ok) {
+                store.set_device_present(
+                    !match_in_listing(by_id, "Leo_Bodnar").empty());
+            }
 
             // HOT-SWITCH TO A BETTER RECEIVER
             //
@@ -540,13 +605,19 @@ int main(int argc, char** argv)
             // second-guessed.
             // --- receivers: keep both open, then choose -----------------
             //
-            // One by-id scan per tick feeds everything below.
+            // One scan PER RECEIVER per tick (two opendir walks), and those
+            // results feed both the open decision and the published label, so
+            // nothing is scanned twice for different purposes. An earlier
+            // comment here claimed "one scan"; a reviewer counted.
             std::string primary_path, fallback_path;
-            const char* primary_src_hint  = kPositionSourceUBlox;
+            const char* primary_src_hint   = kPositionSourceUBlox;
+            const char* fallback_src_hint  = kPositionSourceLeoBodnar;
+            bool        paths_known        = true;
             if (opt.serial_path.empty()) {
-                primary_path  = find_ublox_serial();
-                fallback_path = find_leo_bodnar_serial();
-                if (primary_path.empty() && fallback_path.empty()) {
+                paths_known   = scan_ok;
+                primary_path  = scan_ok ? match_in_listing(by_id, "u-blox")     : std::string();
+                fallback_path = scan_ok ? match_in_listing(by_id, "Leo_Bodnar") : std::string();
+                if (scan_ok && primary_path.empty() && fallback_path.empty()) {
                     // NO by-id ENTRIES AT ALL. Not the same as "no receiver":
                     // a device without ID_SERIAL, a container, or an image
                     // without the by-id udev rules gives an empty directory
@@ -556,8 +627,22 @@ int main(int argc, char** argv)
                     // published nothing on such a machine, forever. Found by
                     // review. The device cannot be identified this way, so
                     // its source stays unknown rather than guessed.
-                    primary_path     = kDefaultSerialPath;
-                    primary_src_hint = "";
+                    // kDefaultSerialPath is /dev/gpsdo -- the LEO BODNAR's
+                    // udev symlink -- so it belongs in the FALLBACK slot, not
+                    // the survey slot. An earlier version put it in primary,
+                    // which would have published the bench GPSDO's position
+                    // as the survey receiver's. Its identity still cannot be
+                    // confirmed without by-id, so the source stays unknown.
+                    //
+                    // NOTE: on this machine every by-id-derived signal is
+                    // blind. device_present is left as last known (false at
+                    // startup), so gsm_monitor will not switch the SDR to a
+                    // 10 MHz reference that is in fact present and being
+                    // read. Raised by review; fixing that needs a presence
+                    // check that does not depend on by-id, which is a
+                    // separate change.
+                    fallback_path     = kDefaultSerialPath;
+                    fallback_src_hint = "";
                 }
             } else {
                 // --serial pins one device: exactly one receiver, no second
@@ -588,8 +673,19 @@ int main(int argc, char** argv)
                 } else if (!epoll_add(ep, r.src.fd(), EPOLLIN)) {
                     // Mandatory: an un-polled open port is held exclusively
                     // with nothing ever reading from it.
-                    r.src.close_device();
-                    r.src.note_retry(now);
+                    //
+                    // Routed through close_receiver rather than closed here:
+                    // that is the only place a receiver's store is reset, and
+                    // select_position() trusts has_fix, so a port closed
+                    // outside it is the one gap through which a closed
+                    // receiver's retained fix could be published. It was also
+                    // entirely silent -- an epoll watch limit or EPERM closed
+                    // the port and retried forever with nothing in the
+                    // journal. Both found by review.
+                    std::fprintf(stderr,
+                                 "[wbr-gpsd] %s at %s: cannot watch the port, releasing it\n",
+                                 r.role, path.c_str());
+                    close_receiver(r, "epoll registration failed");
                 } else {
                     r.fail_logged = false;
                     // Decided once, here, and then left alone for as long as
@@ -604,8 +700,12 @@ int main(int argc, char** argv)
                                  opt.baud);
                 }
             };
-            service(primary, primary_path, primary_src_hint);
-            if (opt.serial_path.empty()) service(fallback, fallback_path, kPositionSourceLeoBodnar);
+            // A failed listing means we know nothing new; leave both
+            // receivers exactly as they are rather than closing them.
+            if (paths_known) {
+                service(primary, primary_path, primary_src_hint);
+                if (opt.serial_path.empty()) service(fallback, fallback_path, fallback_src_hint);
+            }
 
             publish(now);
 
@@ -650,12 +750,20 @@ int main(int argc, char** argv)
                 }
             }
 
-            // A fix that stopped arriving stops being a fix. The position is
-            // retained so a consumer can still show a last-known location,
-            // but has_fix goes false.
         }
 
         // --- push -----------------------------------------------------------
+
+        // Drain any deferred correction BEFORE deciding what to broadcast.
+        // Draining after the push meant the broadcast carried the pre-close
+        // snapshot and watchers waited a whole further poll cycle for the
+        // truth. Still kept as a backstop even though both close paths now
+        // publish inline: close_receiver() is also reachable from the
+        // periodic block, and a flag that is set must always be drained.
+        if (republish_after_close) {
+            republish_after_close = false;
+            publish(now_mono_ms());
+        }
 
         const bool changed   = store.seq() != last_seq;
         const bool heartbeat = now - last_heartbeat_ms >= kHeartbeatMs;
@@ -668,11 +776,6 @@ int main(int argc, char** argv)
         // Everything queued this pass -- HELLOs, request replies, NMEA
         // passthrough, the FIX above -- is written here, and EPOLLOUT is
         // armed only for whoever could not take it all.
-        if (republish_after_close) {
-            republish_after_close = false;
-            publish(now_mono_ms());
-        }
-
         clients.sync_all();
     }
 

@@ -1,12 +1,34 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace wbr_gps {
 
 // Case-insensitive scan of `dir` for an entry containing `needle`. Returns a
 // full path, or "" if nothing matched or the directory is unreadable.
 std::string scan_by_id_for(const char* dir, const char* needle);
+
+// ONE listing of /dev/serial/by-id, with failure distinguishable from empty.
+//
+// scan_by_id_for() returns "" both for "scanned fine, nothing matched" and
+// for "could not scan at all", and the caller cannot tell them apart. That
+// conflation is dangerous now that the scan result drives open/close
+// decisions: a transient opendir() failure -- EMFILE is a condition this
+// daemon explicitly models elsewhere -- looked exactly like "the device was
+// unplugged", so a healthy attached receiver was torn down and the journal
+// said it was gone. Found by review.
+//
+// Returns false if the directory could not be listed; `out` is then
+// meaningless. Returns true with an empty `out` for a readable but empty
+// directory, which genuinely does mean nothing is attached.
+bool list_by_id(std::vector<std::string>& out);
+bool list_by_id_in(const char* dir, std::vector<std::string>& out);
+
+// Pick the entry matching `needle` from an already-obtained listing. Pure;
+// the same total order as scan_by_id_for (lexicographically smallest match,
+// not first-encountered, so repeated scans of an unchanged directory agree).
+std::string match_in_listing(const std::vector<std::string>& entries, const char* needle);
 
 // Full path to the Leo Bodnar serial device via /dev/serial/by-id, or "".
 std::string find_leo_bodnar_serial();
