@@ -17,6 +17,9 @@ public:
     void set_serial_ok(bool v);
     void set_hid_ok(bool v);
     void set_device_present(bool v);
+    // Which receiver position is coming from; one of the kPositionSource*
+    // names, or "" when none is open. See Snapshot::position_source.
+    void set_position_source(const std::string& v);
     void set_gpsdo_locked(bool v);
 
     // Drop has_fix when the last fix is older than max_age_ms. The position

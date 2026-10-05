@@ -36,6 +36,13 @@ void StateStore::set_device_present(bool v)
     bump();
 }
 
+void StateStore::set_position_source(const std::string& v)
+{
+    if (snap_.position_source == v) return;
+    snap_.position_source = v;
+    bump();
+}
+
 void StateStore::set_gpsdo_locked(bool v)
 {
     if (snap_.gpsdo_locked == v) return;

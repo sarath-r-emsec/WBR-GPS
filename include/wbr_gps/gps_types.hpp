@@ -17,10 +17,23 @@ int64_t now_mono_ms();
 // One complete view of GPS state. Every health field is independent on
 // purpose: "I could not read the device" must never be confusable with "the
 // device is not locked". That conflation is the original bug.
+// Values for Snapshot::position_source. Stable wire strings -- consumers
+// compare against these, so they are not free to change.
+inline constexpr const char* kPositionSourceUBlox     = "u-blox";
+inline constexpr const char* kPositionSourceLeoBodnar = "lbe-1421";
+
 struct Snapshot {
     uint64_t seq = 0;
 
     // --- health, four independent signals ---
+    //
+    // device_present is specifically about the LEO BODNAR, and must stay that
+    // way: gsm_monitor reads it to decide whether a 10 MHz external reference
+    // is wired into the SDR. Widening it to "some GPS receiver is attached"
+    // would make a SparkFun-only setup claim a reference that is not there,
+    // and the SDR would be configured to run off a clock it does not have.
+    // Which receiver supplies POSITION is a separate question -- see
+    // position_source below.
     bool device_present = false;  // a Leo Bodnar is attached to USB at all
     bool serial_ok      = false;  // the daemon currently holds the serial port
     bool hid_ok         = false;  // the daemon currently holds the hidraw device
@@ -45,6 +58,16 @@ struct Snapshot {
 
     // Age of the fix in ms, computed when the snapshot is serialized.
     int64_t fix_age_ms = 0;
+
+    // Which receiver lat/lon came from: kPositionSourceUBlox (the SparkFun
+    // survey board) or kPositionSourceLeoBodnar (the bench GPSDO, used as a
+    // fallback). Empty means unknown -- no receiver, or a peer too old to send
+    // the field. Treat empty as "do not trust this as a survey fix".
+    //
+    // A consumer that logs position for a MOVING test should record this, or
+    // at least refuse rows that are not kPositionSourceUBlox. The GPSDO does
+    // not move; its position is the building's.
+    std::string position_source;
 };
 
 } // namespace wbr_gps

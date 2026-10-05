@@ -386,6 +386,37 @@ int main(int argc, char** argv)
             // must stay separately reportable.
             store.set_device_present(leo_bodnar_present());
 
+            // HOT-SWITCH TO A BETTER RECEIVER
+            //
+            // The reopen path below only runs when the port is closed, so
+            // without this a SparkFun plugged in mid-session would be ignored
+            // for as long as the Leo Bodnar kept working -- which is forever.
+            // That is the normal way of working: start the GUI at the bench,
+            // plug the survey receiver in on the way out.
+            //
+            // So when auto-discovering, compare what we hold against what we
+            // would choose now and close ours if they differ. Closing is the
+            // whole action: the reopen path re-discovers, and routing the
+            // switch through it means open failure, epoll registration and
+            // retry backoff are handled in exactly one place.
+            //
+            // Only when the path was not pinned with --serial. An explicit
+            // path is an instruction, not a preference, and must not be
+            // second-guessed.
+            if (opt.serial_path.empty() && serial.fd() >= 0) {
+                std::string want_src;
+                const std::string want = find_position_serial(&want_src);
+                if (!want.empty() && want != serial.path()) {
+                    std::fprintf(stderr,
+                                 "[wbr-gpsd] switching position source to %s (%s)\n",
+                                 want_src.c_str(), want.c_str());
+                    epoll_drop(ep, serial.fd());
+                    serial.close_device();
+                    store.set_serial_ok(false);
+                    store.set_position_source("");
+                }
+            }
+
             // Bring the listener back after a hard accept failure. If the
             // condition has not cleared, the next accept fails again and
             // pauses it again -- bounded at one attempt per backoff rather
@@ -401,8 +432,13 @@ int main(int argc, char** argv)
 
             if (serial.fd() < 0 && serial.should_retry(now)) {
                 std::string path = opt.serial_path;
+                std::string path_src;
                 if (path.empty()) {
-                    path = find_leo_bodnar_serial();
+                    path = find_position_serial(&path_src);
+                    // Nothing in by-id: fall back to the compiled-in device
+                    // path and leave path_src empty. An unidentified port is
+                    // reported as an unknown source rather than assumed to be
+                    // the survey receiver.
                     if (path.empty()) path = kDefaultSerialPath;
                 }
                 serial.set_path(path);
@@ -429,6 +465,7 @@ int main(int argc, char** argv)
                     serial.note_retry(now);
                 } else {
                     store.set_serial_ok(true);
+                    store.set_position_source(path_src);
                     serial_fail_logged = false;
                     std::fprintf(stderr, "[wbr-gpsd] serial open: %s @ %d\n",
                                  path.c_str(), opt.baud);
