@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -115,8 +116,66 @@ static void test_position_none_reports_unknown_not_a_guess()
     ASSERT_TRUE(src.empty());
 }
 
+// --- scan failure must be distinguishable from an empty directory ----------
+// Both used to return "" and the caller could not tell them apart, so a
+// transient opendir() failure looked exactly like "the device was unplugged"
+// and tore down healthy attached receivers. The opposite mistake is just as
+// bad: treating a permanent absence as transient means the daemon never
+// opens anything. main() needs both answers to tell them apart.
+
+static void test_unreadable_directory_reports_failure_not_emptiness()
+{
+    std::vector<std::string> out;
+    const bool ok = wbr_gps::list_by_id_in("/nonexistent/wbrgps/by-id", out);
+    ASSERT_FALSE(ok);                 // "I could not look"
+    ASSERT_TRUE(out.empty());
+}
+
+static void test_empty_directory_reports_success_and_nothing_attached()
+{
+    const std::string dir = make_tmpdir();
+    ASSERT_TRUE(!dir.empty());
+    std::vector<std::string> out;
+    const bool ok = wbr_gps::list_by_id_in(dir.c_str(), out);
+    ASSERT_TRUE(ok);                  // "I looked, and nothing is there"
+    ASSERT_TRUE(out.empty());
+}
+
+static void test_listing_then_matching_finds_each_receiver()
+{
+    const std::string dir = make_tmpdir();
+    ASSERT_TRUE(!dir.empty());
+    touch(dir + "/usb-Leo_Bodnar_Electronics_LBE-1421_GPSDO-if00");
+    touch(dir + "/usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00");
+    touch(dir + "/usb-Some_Other_Vendor_Widget-if00");
+
+    std::vector<std::string> out;
+    ASSERT_TRUE(wbr_gps::list_by_id_in(dir.c_str(), out));
+    ASSERT_TRUE(out.size() == 3);
+    // One listing, both receivers derived from it -- three separate scans
+    // could disagree within a single tick.
+    ASSERT_TRUE(wbr_gps::match_in_listing(out, "u-blox").find("u-blox") != std::string::npos);
+    ASSERT_TRUE(wbr_gps::match_in_listing(out, "Leo_Bodnar").find("Leo_Bodnar") != std::string::npos);
+    ASSERT_TRUE(wbr_gps::match_in_listing(out, "Garmin").empty());
+}
+
+static void test_match_is_deterministic_not_readdir_order()
+{
+    // Two entries for one composite device: a first-encountered rule makes the
+    // chosen path depend on filesystem order, which the caller reads as "the
+    // device changed" and churns a port every tick.
+    std::vector<std::string> a = {"/d/usb-u-blox_X-if02", "/d/usb-u-blox_X-if00"};
+    std::vector<std::string> b = {"/d/usb-u-blox_X-if00", "/d/usb-u-blox_X-if02"};
+    ASSERT_STREQ(wbr_gps::match_in_listing(a, "u-blox"),
+                 wbr_gps::match_in_listing(b, "u-blox"));
+}
+
 static void run_tests()
 {
+    test_unreadable_directory_reports_failure_not_emptiness();
+    test_empty_directory_reports_success_and_nothing_attached();
+    test_listing_then_matching_finds_each_receiver();
+    test_match_is_deterministic_not_readdir_order();
     test_position_prefers_ublox_over_leo_bodnar();
     test_position_falls_back_to_leo_bodnar();
     test_position_ublox_alone_is_used();

@@ -614,10 +614,30 @@ int main(int argc, char** argv)
             const char* fallback_src_hint  = kPositionSourceLeoBodnar;
             bool        paths_known        = true;
             if (opt.serial_path.empty()) {
-                paths_known   = scan_ok;
+                // A FAILED listing is ambiguous, and the two readings need
+                // opposite responses:
+                //
+                //   transient failure (EMFILE, a brief permissions blip)
+                //     -> change nothing. Tearing down an attached receiver
+                //        because a directory could not be opened is the bug
+                //        review found.
+                //   permanent absence (no by-id udev rules, a container, an
+                //   image without them)
+                //     -> the compiled-in path must still be tried, or the
+                //        daemon opens nothing forever. That was the OTHER bug
+                //        review found, and gating the fallback behind a
+                //        successful scan reintroduced it in a new form.
+                //
+                // One scan cannot distinguish them, so the tie-breaker is
+                // whether we currently hold a receiver. Holding one, a failed
+                // scan is treated as transient and nothing is touched.
+                // Holding nothing, there is no healthy state to protect and
+                // the default path is worth trying.
+                const bool holding_any = primary.src.fd() >= 0 || fallback.src.fd() >= 0;
+                paths_known   = scan_ok || !holding_any;
                 primary_path  = scan_ok ? match_in_listing(by_id, "u-blox")     : std::string();
                 fallback_path = scan_ok ? match_in_listing(by_id, "Leo_Bodnar") : std::string();
-                if (scan_ok && primary_path.empty() && fallback_path.empty()) {
+                if (primary_path.empty() && fallback_path.empty() && paths_known) {
                     // NO by-id ENTRIES AT ALL. Not the same as "no receiver":
                     // a device without ID_SERIAL, a container, or an image
                     // without the by-id udev rules gives an empty directory
