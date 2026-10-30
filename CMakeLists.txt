@@ -113,6 +113,11 @@ target_link_libraries(test_client PRIVATE wbr_gps_core util pthread)
 add_dependencies(test_client wbr-gpsd)
 add_test(NAME client COMMAND test_client)
 
+add_executable(test_client_error_lines tests/test_client_error_lines.cpp)
+target_include_directories(test_client_error_lines PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_client_error_lines PRIVATE wbr_gps_core pthread)
+add_test(NAME client_error_lines COMMAND test_client_error_lines)
+
 # Two-receiver test: launches the real wbr-gpsd against TWO ptys presented as
 # a u-blox and a Leo Bodnar via --by-id-dir. The only test that exercises the
 # fallback slot at all -- every other daemon test passes --serial, which makes

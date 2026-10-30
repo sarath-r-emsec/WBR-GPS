@@ -1,0 +1,129 @@
+// A DAEMON THAT CAN ONLY SEND ERRORS MUST NOT LOOK HEALTHY.
+//
+// The client refreshed its liveness timer on every successful read(), before
+// a line was even framed. So when the daemon could not encode a snapshot and
+// sent {"class":"ERROR","msg":"encode failed"} -- which fails
+// snapshot_from_json, misses the NMEA branch and is discarded -- the bytes had
+// already refreshed the timer. With the daemon heartbeating every 2 s against
+// a 6 s timeout, the timeout could never fire: mark_unavailable() was never
+// called and snapshot() kept serving the last good fix with service_ok true
+// and fix_age_ms 0, indefinitely.
+//
+// That was reachable from one NMEA sentence with an absurd altitude (fixed
+// separately in the parser). This is the second half: even if the daemon is
+// wedged for some reason nobody predicted, the client must say so.
+//
+// A real daemon cannot be made to do this any more, so the peer here is a
+// hand-rolled server that sends one good FIX and then only errors.
+
+#include "wbr_gps/client.hpp"
+#include "test_util.h"
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+
+// One good FIX, then errors forever. lat/lon are distinctive so the test can
+// prove the stale value is what would have been served.
+const char* kGoodFix =
+    "{\"class\":\"FIX\",\"seq\":1,\"device_present\":true,\"serial_ok\":true,"
+    "\"hid_ok\":true,\"gpsdo_locked\":true,\"has_fix\":true,\"fix_quality\":1,"
+    "\"satellites\":9,\"hdop\":0.80,\"lat\":48.1173000,\"lon\":11.5166700,"
+    "\"alt_m\":500.00,\"speed_kph\":0.000,\"time_utc\":\"123519.00\","
+    "\"fix_age_ms\":0,\"fix_mono_ms\":1000,\"position_source\":\"u-blox\"}\n";
+const char* kError = "{\"class\":\"ERROR\",\"msg\":\"encode failed\"}\n";
+
+void serve(std::string path)
+{
+    const int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) return;
+    struct sockaddr_un a {};
+    a.sun_family = AF_UNIX;
+    std::snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
+    ::unlink(path.c_str());
+    if (::bind(srv, (struct sockaddr*)&a, sizeof a) != 0) { ::close(srv); return; }
+    ::listen(srv, 4);
+
+    while (!g_stop.load()) {
+        const int c = ::accept(srv, nullptr, nullptr);
+        if (c < 0) break;
+        ssize_t rc = ::write(c, "{\"class\":\"HELLO\",\"proto\":1}\n", 28);
+        rc = ::write(c, kGoodFix, std::strlen(kGoodFix));
+        (void)rc;
+        // Now nothing but errors, faster than the 6 s silence timeout so the
+        // socket is never actually quiet.
+        while (!g_stop.load()) {
+            if (::write(c, kError, std::strlen(kError)) <= 0) break;
+            ::usleep(500000);
+        }
+        ::close(c);
+    }
+    ::close(srv);
+    ::unlink(path.c_str());
+}
+
+} // namespace
+
+static void test_error_lines_do_not_pass_for_a_live_daemon()
+{
+    char tmpl[] = "/tmp/wbrce.XXXXXX";
+    const char* dir = ::mkdtemp(tmpl);
+    ASSERT_TRUE(dir != nullptr);
+    const std::string sock = std::string(dir) + "/s.sock";
+
+    std::thread server(serve, sock);
+    ::usleep(300000);
+
+    wbr_gps::Client c;
+    ASSERT_TRUE(c.start(sock));
+
+    // The good FIX must arrive and be served.
+    bool got = false;
+    for (int i = 0; i < 40; ++i) {
+        const wbr_gps::Snapshot s = c.snapshot();
+        if (s.service_ok && s.has_fix) { got = true; break; }
+        ::usleep(100000);
+    }
+    ASSERT_TRUE(got);
+
+    // From here the peer sends only errors. Past the silence timeout the
+    // client must stop claiming the service is up -- THIS is the assertion
+    // that used to fail: service_ok stayed true forever with a frozen fix.
+    bool went_down = false;
+    for (int i = 0; i < 100; ++i) {        // up to 10 s, timeout is 6 s
+        if (!c.snapshot().service_ok) { went_down = true; break; }
+        ::usleep(100000);
+    }
+    if (!went_down) {
+        const wbr_gps::Snapshot s = c.snapshot();
+        std::fprintf(stderr,
+                     "FAIL: still service_ok after only ERROR lines -- "
+                     "has_fix=%d lat=%.5f fix_age_ms=%lld\n",
+                     (int)s.has_fix, s.lat, (long long)s.fix_age_ms);
+    }
+    ASSERT_TRUE(went_down);
+
+    g_stop.store(true);
+    c.stop();
+    ::unlink(sock.c_str());
+    server.detach();          // the accept() may be parked; the process exits
+    ::rmdir(dir);
+}
+
+static void run_tests()
+{
+    test_error_lines_do_not_pass_for_a_live_daemon();
+}
+
+TEST_MAIN

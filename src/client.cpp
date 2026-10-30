@@ -202,12 +202,40 @@ void Client::run()
                 const ssize_t n = ::read(fd, io, sizeof io);
                 if (n <= 0) break;                 // daemon gone
                 buf.append(io, (size_t)n);
-                last_msg_ms = now_mono_ms();
+                // NOT stamped here. See the note at the per-line stamp below:
+                // refreshing liveness on raw BYTES let a daemon that could
+                // emit nothing but errors look perfectly healthy forever.
 
                 size_t nl;
                 while ((nl = buf.find('\n')) != std::string::npos) {
                     const std::string line = buf.substr(0, nl);
                     buf.erase(0, nl + 1);
+
+                    // LIVENESS IS REFRESHED PER LINE, AND NOT BY AN ERROR.
+                    //
+                    // This used to be stamped on every successful read(),
+                    // before a line was even framed. That turned an outage
+                    // into a lie. When the daemon cannot encode a snapshot it
+                    // sends {"class":"ERROR","msg":"encode failed"} -- which
+                    // fails snapshot_from_json, misses the NMEA branch and is
+                    // discarded -- but the bytes had already refreshed the
+                    // timer. The daemon heartbeats every 2 s against this
+                    // 6 s timeout, so the timeout could never fire,
+                    // mark_unavailable() was never called, and snapshot()
+                    // kept serving the last good fix with service_ok true and
+                    // fix_age_ms 0. Measured: ten seconds after one bad NMEA
+                    // sentence wedged the encoder, a consumer still read
+                    // "fresh fix, measured this millisecond", frozen, with no
+                    // field it could check to know otherwise.
+                    //
+                    // An unrecognised class still refreshes, deliberately: a
+                    // future message type this build does not know must not
+                    // look like a dead daemon. ERROR is not unrecognised --
+                    // it is the daemon saying it has nothing to give.
+                    std::string cls, raw;
+                    const bool is_error =
+                        json_get_string(line, "class", cls) && cls == "ERROR";
+                    if (!is_error) last_msg_ms = now_mono_ms();
 
                     Snapshot s;
                     if (snapshot_from_json(line, s)) {
@@ -216,9 +244,7 @@ void Client::run()
                         cached_ = s;
                         continue;
                     }
-                    std::string cls, raw;
-                    if (json_get_string(line, "class", cls) && cls == "NMEA" &&
-                        json_get_string(line, "raw", raw)) {
+                    if (cls == "NMEA" && json_get_string(line, "raw", raw)) {
                         std::function<void(const std::string&)> cb;
                         { std::lock_guard<std::mutex> lk(mu_); cb = nmea_cb_; }
                         // A subscriber's callback is arbitrary user code
