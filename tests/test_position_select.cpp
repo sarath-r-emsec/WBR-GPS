@@ -4,6 +4,8 @@
 using wbr_gps::PositionPick;
 using wbr_gps::select_position;
 using wbr_gps::SelectInputs;
+using wbr_gps::kHandoverDwellMs;
+using wbr_gps::kMaxUsableHdop;
 
 // These cases are the seven real-world situations the previous design handled
 // as separate code paths, written out as the four booleans they actually are.
@@ -52,9 +54,10 @@ static void test_primary_regaining_its_fix_takes_over_again()
     in.primary_open  = true; in.primary_has_fix  = false;
     in.fallback_open = true; in.fallback_has_fix = true;
     ASSERT_TRUE(select_position(in) == PositionPick::Fallback);
-    // ...and the instant it sees sky again it is preferred once more. No
-    // event, no handover, no warm-up: the rule simply re-evaluates.
-    in.primary_has_fix = true;
+    // ...and once it has held sky for the dwell it is preferred once more.
+    in.previous            = PositionPick::Fallback;
+    in.primary_has_fix     = true;
+    in.primary_fix_held_ms = kHandoverDwellMs;
     ASSERT_TRUE(select_position(in) == PositionPick::Primary);
 }
 
@@ -106,7 +109,10 @@ static void test_selection_is_pure()
 // Every row is correctly labelled and carries has_fix=false where
 // appropriate, so this is the designed behaviour -- but it is deliberate, and
 // pinning it here stops it being "fixed" later by someone who reads the
-// symptom as a bug. The protection for a consumer is has_fix plus
+// symptom as a bug. NOTE: this exercises the raw table with `previous` left
+// at None. In the daemon `previous` is threaded through, and the dwell damps
+// exactly this alternation -- see
+// test_hysteresis_applies_only_to_the_switch_back. The protection for a consumer is has_fix plus
 // position_source, never lat/lon alone.
 static void test_alternating_fix_states_alternate_the_source()
 {
@@ -133,27 +139,96 @@ static void test_alternating_fix_states_alternate_the_source()
     ASSERT_TRUE(select_position(in) == PositionPick::Fallback);
 }
 
-// No hysteresis by design: there is no "prefer the one I was already using"
-// input, so selection is a pure function of the current fix states. Recorded
-// so the absence is a known property rather than an oversight.
-static void test_selection_has_no_hysteresis()
+// HYSTERESIS APPLIES TO THE SWITCH BACK ONLY.
+//
+// This test used to assert the opposite -- "no hysteresis by design" -- and
+// that was a real defect rather than a property worth keeping: has_fix flips
+// at the GGA rate, so under canopy position_source oscillated once a second.
+// Both receivers ride in the same vehicle, so the coordinates barely move
+// across a handover; what the flapping destroys is the LABEL, and
+// gps_types.hpp tells consumers to refuse rows that are not the survey
+// receiver's. Half a survey, discarded at random, with nothing in the data to
+// explain it.
+static void test_hysteresis_applies_only_to_the_switch_back()
 {
     SelectInputs a;
     a.primary_open = true; a.fallback_open = true; a.fallback_has_fix = true;
-    const PositionPick first = select_position(a);
-    a.primary_has_fix = true;
-    const PositionPick second = select_position(a);
+
+    // Losing the primary hands over AT ONCE: something must supply a position.
+    a.previous = PositionPick::Primary;
     a.primary_has_fix = false;
-    const PositionPick third = select_position(a);
-    ASSERT_TRUE(first == PositionPick::Fallback);
-    ASSERT_TRUE(second == PositionPick::Primary);
-    ASSERT_TRUE(third == first);          // returns, no stickiness
+    ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+
+    // Getting it back does NOT, until it has held the fix for the dwell.
+    a.previous = PositionPick::Fallback;
+    a.primary_has_fix = true;
+    a.primary_fix_held_ms = kHandoverDwellMs / 2;
+    ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+
+    a.primary_fix_held_ms = kHandoverDwellMs;
+    ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
+// The dwell must never leave us without a position. If the fallback has no
+// fix of its own there is nothing to wait on, so the primary is taken the
+// instant it has one however briefly it has held it.
+static void test_dwell_never_costs_a_position()
+{
+    SelectInputs a;
+    a.primary_open  = true; a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = false;
+    a.previous      = PositionPick::Fallback;
+    a.primary_fix_held_ms = 0;
+    ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
+// A fix with absurd geometry must not beat a clean one from the other
+// receiver purely because it came from the preferred receiver -- which was
+// the wrong call exactly under the marginal sky this design exists for.
+static void test_poor_geometry_does_not_win_over_a_clean_fallback()
+{
+    SelectInputs a;
+    a.primary_open  = true; a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = true;
+    a.primary_hdop  = kMaxUsableHdop + 10.0;
+    ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+
+    // At the threshold it is still preferred: the bar rejects useless fixes,
+    // not merely mediocre ones.
+    a.primary_hdop = kMaxUsableHdop;
+    ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
+// ...but a poor fix still beats NO fix. We only declined to prefer it.
+static void test_poor_geometry_still_beats_no_fallback_fix()
+{
+    SelectInputs a;
+    a.primary_open  = true; a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = false;
+    a.primary_hdop  = kMaxUsableHdop + 100.0;
+    ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
+// An HDOP of 0 means the receiver reported none. That is not evidence of a
+// bad fix and must not be read as one -- every GGA without an HDOP field
+// would otherwise lose the primary.
+static void test_unreported_hdop_is_not_treated_as_poor()
+{
+    SelectInputs a;
+    a.primary_open  = true; a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = true;
+    a.primary_hdop  = 0.0;
+    ASSERT_TRUE(select_position(a) == PositionPick::Primary);
 }
 
 static void run_tests()
 {
     test_alternating_fix_states_alternate_the_source();
-    test_selection_has_no_hysteresis();
+    test_hysteresis_applies_only_to_the_switch_back();
+    test_dwell_never_costs_a_position();
+    test_poor_geometry_does_not_win_over_a_clean_fallback();
+    test_poor_geometry_still_beats_no_fallback_fix();
+    test_unreported_hdop_is_not_treated_as_poor();
     test_primary_with_a_fix_wins();
     test_blind_primary_falls_back_to_a_fixed_fallback();
     test_primary_absent_uses_the_fallback();

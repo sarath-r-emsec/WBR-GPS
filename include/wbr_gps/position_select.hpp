@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace wbr_gps {
 
 // WHICH RECEIVER'S POSITION GETS PUBLISHED.
@@ -34,16 +36,58 @@ enum class PositionPick {
     Fallback,  // the bench GPSDO
 };
 
+// Above this, a fix is not worth preferring over a clean one from the other
+// receiver. HDOP over 20 is "poor" by convention -- a 1-satellite geometry
+// whose position may be hundreds of metres out. The threshold is deliberately
+// permissive: it rejects useless fixes, not merely mediocre ones, because
+// between two co-located receivers the primary is still the one we want.
+inline constexpr double kMaxUsableHdop = 20.0;
+
+// How long the primary must hold a fix before we switch BACK to it from the
+// fallback. See the asymmetry note on select_position().
+inline constexpr int64_t kHandoverDwellMs = 5000;
+
 struct SelectInputs {
     bool primary_open     = false;
     bool primary_has_fix  = false;   // post-staleness
     bool fallback_open    = false;
     bool fallback_has_fix = false;   // post-staleness
+
+    // The primary's HDOP, or 0 when the receiver did not report one. A fix
+    // with absurd geometry should not beat a clean fix from the other
+    // receiver purely because it came from the preferred one -- which is the
+    // wrong call exactly under the marginal-sky conditions this design exists
+    // for.
+    double primary_hdop = 0.0;
+
+    // How long the primary has CONTINUOUSLY held a fix, 0 when it has none.
+    // Feeds the dwell below.
+    int64_t primary_fix_held_ms = 0;
+
+    // What was picked last time. The one piece of history the rule gets.
+    PositionPick previous = PositionPick::None;
 };
 
-// Pure. A fix beats no fix; between two fixes the primary wins; with no fix
-// anywhere an attached receiver is still named, so a consumer can tell "the
-// survey receiver has no fix" from "there is no survey receiver".
+// Pure. A usable fix beats no fix; between two fixes the primary wins; with no
+// fix anywhere an attached receiver is still named, so a consumer can tell
+// "the survey receiver has no fix" from "there is no survey receiver".
+//
+// HANDOVER IS ASYMMETRIC, AND THAT IS THE POINT.
+//
+// Switching TO the fallback is immediate: the primary just lost its fix and
+// something must supply a position now. Switching BACK waits until the primary
+// has held a fix for kHandoverDwellMs, and only while the fallback still has
+// one -- so the dwell never costs us a position, it only decides which of two
+// live fixes is published.
+//
+// Without it, has_fix flips at the GGA rate and so does position_source. On a
+// real drive both receivers are in the same vehicle, so the COORDINATES barely
+// move across a handover -- the damage is to the LABEL. gps_types.hpp tells a
+// consumer to record position_source "or at least refuse rows that are not
+// kPositionSourceUBlox", so a label oscillating once a second under canopy
+// throws away roughly half a survey at random, with nothing in the data to
+// show why. The same flapping was already fixed on the raw-NMEA capture path
+// by gating it on attachment (see main.cpp); the published position kept it.
 PositionPick select_position(const SelectInputs& in);
 
 } // namespace wbr_gps

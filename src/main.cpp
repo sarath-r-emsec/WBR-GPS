@@ -262,6 +262,9 @@ int main(int argc, char** argv)
 
     // Which receiver was selected last tick; decides NMEA forwarding.
     PositionPick selected = PositionPick::None;
+    // Monotonic time at which the primary's current run of fixes began, 0
+    // while it has none. Feeds SelectInputs::primary_fix_held_ms.
+    int64_t      primary_fix_since_ms = 0;
     // close_receiver() is defined before publish(), so it flags rather than
     // calls; the dispatch loop drains the flag once the batch is processed.
     bool republish_after_close = false;
@@ -330,11 +333,24 @@ int main(int argc, char** argv)
         primary.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
         fallback.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
 
+        // How long the primary has CONTINUOUSLY held a fix. Reset the instant
+        // it loses one, so a receiver that flickers never accumulates dwell
+        // and never wins the switch-back early.
+        if (primary.store.current().has_fix) {
+            if (primary_fix_since_ms == 0) primary_fix_since_ms = t;
+        } else {
+            primary_fix_since_ms = 0;
+        }
+
         SelectInputs si;
         si.primary_open     = primary.src.fd() >= 0;
         si.primary_has_fix  = primary.store.current().has_fix;
         si.fallback_open    = fallback.src.fd() >= 0;
         si.fallback_has_fix = fallback.store.current().has_fix;
+        si.primary_hdop     = primary.store.current().hdop;
+        si.primary_fix_held_ms =
+            primary_fix_since_ms == 0 ? 0 : (t - primary_fix_since_ms);
+        si.previous         = selected;
 
         const PositionPick pick = select_position(si);
         if (pick != selected) {
