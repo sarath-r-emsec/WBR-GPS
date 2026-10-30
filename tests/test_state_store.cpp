@@ -125,10 +125,12 @@ static void test_bad_coords_rejected_at_parser()
     const std::string bad_gga = body + buf;
 
     st.apply_nmea(bad_gga, 1000);
-    // Quality field claims a fix, but coords are garbage.
-    ASSERT_EQ(st.current().fix_quality, 1);
     // has_fix must be false: we do not hold a trustworthy position.
     ASSERT_FALSE(st.current().has_fix);
+    // And the quality claim is dropped with it -- see the matching note in
+    // test_nmea_parser.cpp. A snapshot saying "quality 1, no fix" is read as
+    // a live fix by any consumer using fix_quality > 0.
+    ASSERT_EQ(st.current().fix_quality, 0);
 }
 
 // --- position and its label move together ----------------------------------

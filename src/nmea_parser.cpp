@@ -74,6 +74,38 @@ static bool nmea_small_uint(const std::string& s, int& out)
     return true;
 }
 
+// isfinite IS NOT IN RANGE, and that gap was a denial of service.
+//
+// hdop, alt_m and speed_kph were taken straight from strtod with only an
+// isfinite guard, so 1e300 sailed through. json_io renders them with %.2f,
+// which is 304 characters for that value -- past the nested position object's
+// buffer. snapshot_to_json then returns {"class":"ERROR"} INSTEAD OF EVERY
+// SNAPSHOT, and it does not heal: alt_m is written only on a fix, so a
+// receiver that loses sky never overwrites the poison. One sentence with a
+// valid checksum silenced the daemon indefinitely, and the checksum is an
+// 8-bit XOR, so roughly 1 corruption in 256 arrives looking valid.
+//
+// Out of range is treated as NOT REPORTED, which is what the isfinite case
+// already did, rather than rejecting the whole sentence: a wild altitude says
+// nothing about whether the coordinates are good, and those are validated
+// separately and strictly.
+static double nmea_bounded(double v, double lo, double hi)
+{
+    if (!std::isfinite(v)) return 0.0;
+    if (v < lo || v > hi)  return 0.0;
+    return v;
+}
+
+// Ceilings chosen to be generous but finite. Altitude: GNSS receivers stop
+// well below 100 km (the COCOM limit is 18 km; balloons reach 40). Speed:
+// 10000 kph is far above the 1000-knot COCOM limit. HDOP: NMEA convention
+// caps the field at 99.99, and a NEGATIVE hdop is not merely odd -- it is
+// read as "receiver reported none" by position_select, which would bypass the
+// usability threshold entirely, so the floor here is 0.
+static constexpr double kMaxAltM     = 100000.0;
+static constexpr double kMaxSpeedKph = 10000.0;
+static constexpr double kMaxHdop     = 1000.0;
+
 bool nmea_quality_is_a_fix(int quality)
 {
     return quality >= 1 && quality <= 5;
@@ -153,25 +185,47 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
         if (!nmea_small_uint(f[7], sats))    sats    = 0;
         snap.fix_quality = quality;
         snap.satellites  = sats;
-        const double hdop = std::strtod(f[8].c_str(), nullptr);
-        snap.hdop        = std::isfinite(hdop) ? hdop : 0.0;
+        snap.hdop = nmea_bounded(std::strtod(f[8].c_str(), nullptr), 0.0, kMaxHdop);
 
         double lat = 0.0, lon = 0.0;
         // has_fix means "we hold a trustworthy position": set true only when
         // fix_quality claims a fix AND both coordinates decode successfully.
         // A quality field claiming a fix while coordinates are garbage is
         // contradictory data; trusting the claim over the data is the bug.
+        // Exactly 0,0 is Null Island, in the Gulf of Guinea. Several receiver
+        // firmwares emit "0000.0000,N,00000.0000,E" with quality 1 during a
+        // cold start or after a reset, and every field of it is well formed,
+        // so nmea_coord cannot object. A survey row there is wrong by about
+        // half the planet. nmea_coord already rejects short fields for the
+        // sibling reason -- "a valid fix on the equator" -- but a properly
+        // zero-padded zero passes every check it makes.
         if (nmea_quality_is_a_fix(snap.fix_quality) && !f[3].empty() && !f[5].empty() &&
             nmea_coord(f[2], f[3][0], CoordAxis::Latitude,  lat) &&
-            nmea_coord(f[4], f[5][0], CoordAxis::Longitude, lon)) {
+            nmea_coord(f[4], f[5][0], CoordAxis::Longitude, lon) &&
+            !(lat == 0.0 && lon == 0.0)) {
             snap.has_fix     = true;
             snap.lat         = lat;
             snap.lon         = lon;
-            const double alt_m = std::strtod(f[9].c_str(), nullptr);
-            snap.alt_m       = std::isfinite(alt_m) ? alt_m : 0.0;
+            snap.alt_m       = nmea_bounded(std::strtod(f[9].c_str(), nullptr),
+                                            -kMaxAltM, kMaxAltM);
             snap.fix_mono_ms = now_mono_ms;
         } else {
             snap.has_fix = false;
+            // AND DROP THE QUALITY THE SENTENCE DID NOT EARN.
+            //
+            // fix_quality and satellites are read before the coordinates are
+            // validated, so a GGA claiming quality 1 with 12 satellites and
+            // unparseable coordinates used to publish exactly that beside
+            // has_fix:false -- an internally contradictory snapshot, and one
+            // a consumer applying the conventional NMEA test (fix_quality > 0)
+            // reads as a live fix. WBR-GSM's adapter does precisely that, so
+            // such a sentence put "GPS: FIX" on its display over a retained
+            // position.
+            //
+            // The raw NMEA stream still carries the sentence verbatim for
+            // anyone who wants what the receiver actually said.
+            snap.fix_quality = 0;
+            snap.satellites  = 0;
         }
         // With no fix we keep the last known position but do NOT advance
         // fix_mono_ms, so age reporting correctly shows the data as stale.
@@ -184,7 +238,7 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
         if (f[2] == "A") {
             const double speed_knots = std::strtod(f[7].c_str(), nullptr);
             const double speed = speed_knots * 1.852;
-            snap.speed_kph = std::isfinite(speed) ? speed : 0.0;
+            snap.speed_kph = nmea_bounded(speed, 0.0, kMaxSpeedKph);
         } else {
             snap.speed_kph = 0.0;
         }

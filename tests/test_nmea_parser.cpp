@@ -1,4 +1,5 @@
 #include "wbr_gps/nmea_parser.hpp"
+#include "wbr_gps/json_io.hpp"
 #include "test_util.h"
 
 #include <cstdio>
@@ -185,10 +186,18 @@ static void test_gga_claims_fix_but_bad_coordinates()
     const std::string bad_coord_gga = with_checksum(
         "$GNGGA,045519.50,1360.00000,N,07740.79521,E,1,04,1.33,921.8,M,-86.3,M,,");
     ASSERT_TRUE(wbr_gps::nmea_apply(bad_coord_gga, s, 1000) == ParseResult::UpdatedFix);
-    // Quality field claims a fix, but coordinate decode failed.
-    ASSERT_EQ(s.fix_quality, 1);
     // has_fix must be false: we do not hold a trustworthy position.
     ASSERT_FALSE(s.has_fix);
+    // ...AND THE QUALITY GOES WITH IT. This assertion used to require
+    // fix_quality to stay 1 here, pinning a snapshot that said "quality 1,
+    // 4 satellites, no fix" -- internally contradictory, and read as a live
+    // fix by anything applying the conventional NMEA test of fix_quality > 0.
+    // WBR-GSM's adapter does exactly that, so this sentence put "GPS: FIX" on
+    // its display over a retained position. The sentence is still forwarded
+    // verbatim on the raw NMEA stream for anyone who wants what the receiver
+    // actually said.
+    ASSERT_EQ(s.fix_quality, 0);
+    ASSERT_EQ(s.satellites, 0);
 }
 
 
@@ -277,6 +286,83 @@ static void test_dead_reckoning_gga_is_not_published_as_a_fix()
     ASSERT_TRUE(ok.lat > 12.9 && ok.lat < 13.1);
 }
 
+
+// --- what adversarial testing found -----------------------------------------
+
+// ONE SENTENCE USED TO SILENCE THE DAEMON INDEFINITELY.
+//
+// hdop, alt_m and speed_kph came straight from strtod with only an isfinite
+// guard, and 1e300 is perfectly finite. json_io renders them with %.2f, which
+// is 304 characters for that value -- past the nested position object buffer
+// -- so snapshot_to_json returned {"class":"ERROR"} for EVERY SUBSEQUENT
+// SNAPSHOT. It did not heal either: alt_m is written only on a fix, so a
+// receiver that lost sky never overwrote the poison.
+//
+// Worse, the client library reported the resulting outage as a fresh fix: it
+// stamps last_msg_ms before discarding the unparseable line, so the silence
+// timeout never fired and consumers saw a frozen position with
+// service_ok:true and fix_age_ms:0.
+//
+// The checksum is an 8-bit XOR, so about 1 corruption in 256 reaches here
+// looking valid. Out of range is now treated as not reported.
+static void test_absurd_magnitudes_do_not_poison_the_snapshot()
+{
+    wbr_gps::Snapshot s;
+    const std::string huge = with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,1.2,1e300,M,,M,,");
+    wbr_gps::nmea_apply(huge, s, 1000);
+    ASSERT_TRUE(s.alt_m == 0.0);                 // not reported, not 1e300
+    ASSERT_TRUE(s.has_fix);                      // the COORDINATES were fine
+
+    // The snapshot must still encode. This is the assertion that matters:
+    // the whole defect was that it stopped.
+    const std::string js = wbr_gps::snapshot_to_json(s, 1100);
+    ASSERT_TRUE(js.find("\"class\":\"FIX\"") != std::string::npos);
+    ASSERT_TRUE(js.find("ERROR") == std::string::npos);
+
+    // Same for an absurd HDOP, which arrives in a different field.
+    wbr_gps::Snapshot h;
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,1e300,900.0,M,,M,,"), h, 1000);
+    ASSERT_TRUE(h.hdop == 0.0);
+    ASSERT_TRUE(wbr_gps::snapshot_to_json(h, 1100).find("ERROR") == std::string::npos);
+}
+
+// A NEGATIVE HDOP IS NOT MERELY ODD -- it bypasses the usability threshold.
+// position_select reads hdop <= 0 as "the receiver reported none", which is
+// treated as usable, so -99 made a fix with unknown geometry beat a clean one
+// from the other receiver.
+static void test_negative_hdop_is_not_reported_rather_than_negative()
+{
+    wbr_gps::Snapshot s;
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,-99,900.0,M,,M,,"), s, 1000);
+    ASSERT_TRUE(s.hdop == 0.0);
+}
+
+// NULL ISLAND IS NOT A FIX.
+//
+// Several receiver firmwares emit 0000.0000,N,00000.0000,E with quality 1
+// during a cold start or after a reset. Every field is well formed, so
+// nmea_coord cannot object -- it rejects SHORT fields for the sibling reason
+// ("a valid fix on the equator"), but a properly zero-padded zero passes every
+// check it makes. A survey row there is wrong by about half the planet.
+static void test_null_island_is_not_a_fix()
+{
+    wbr_gps::Snapshot s;
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,0000.0000,N,00000.0000,E,1,08,0.9,545.4,M,,M,,"), s, 1000);
+    ASSERT_FALSE(s.has_fix);
+    ASSERT_TRUE(s.lat == 0.0 && s.lon == 0.0);
+
+    // A real position that merely has a zero in ONE axis is still fine --
+    // the Greenwich meridian and the equator are real places.
+    wbr_gps::Snapshot g;
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,5130.0000,N,00000.0000,E,1,08,0.9,45.4,M,,M,,"), g, 1000);
+    ASSERT_TRUE(g.has_fix);
+}
+
 static void run_tests()
 {
     test_checksum();
@@ -294,6 +380,9 @@ static void run_tests()
     test_hemisphere_must_match_the_axis();
     test_only_measured_qualities_count_as_a_fix();
     test_dead_reckoning_gga_is_not_published_as_a_fix();
+    test_absurd_magnitudes_do_not_poison_the_snapshot();
+    test_negative_hdop_is_not_reported_rather_than_negative();
+    test_null_island_is_not_a_fix();
 }
 
 TEST_MAIN
