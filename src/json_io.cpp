@@ -33,11 +33,39 @@ size_t find_value(const std::string& js, const char* key)
 
 } // namespace
 
+// Format the position payload as a JSON object, or the literal null.
+//
+// THE NULL IS THE POINT. A consumer cannot reach .fix.lat without going
+// through a nullable object, so the safe read is the easy read -- the only
+// kind that survives consumers nobody reviewed. The flat "lat"/"lon" below
+// are always present and always plausible, which makes trustworthiness
+// opt-in metadata and the dangerous read the convenient one. They stay for
+// compatibility; this is what new consumers should use.
+static int format_position(char* out, size_t cap, bool present,
+                           const Snapshot& s, int64_t age_ms,
+                           double lat, double lon, double alt_m,
+                           double speed_kph, double hdop)
+{
+    if (!present) return std::snprintf(out, cap, "null");
+    return std::snprintf(out, cap,
+        "{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.2f,\"speed_kph\":%.3f,"
+        "\"hdop\":%.2f,\"satellites\":%d,\"quality\":%d,"
+        "\"age_ms\":%lld,\"source\":\"%s\"}",
+        lat, lon, alt_m, speed_kph, hdop, s.satellites, s.fix_quality,
+        (long long)age_ms, escape(s.position_source).c_str());
+}
+
 std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
 {
-    // Age is 0 when we have never had a fix, rather than a huge number, so
-    // clients distinguish "never" via has_fix/fix_mono_ms, not via magnitude.
-    const int64_t age = (s.fix_mono_ms == 0) ? 0 : (now_mono_ms - s.fix_mono_ms);
+    // -1, not 0, when we have never had a fix.
+    //
+    // The old comment said clients distinguish "never" via has_fix or
+    // fix_mono_ms -- but fix_mono_ms was never on the wire, so that
+    // discriminator did not exist for any socket client, and an age of 0 is
+    // also what a fix that arrived this millisecond reports. Both are now
+    // fixed: the sentinel is unambiguous and fix_mono_ms is emitted.
+    const bool    ever_fixed = s.fix_mono_ms != 0;
+    const int64_t age = ever_fixed ? (now_mono_ms - s.fix_mono_ms) : -1;
 
     // Guard doubles against NaN/Inf which produce invalid JSON.
     const double hdop = std::isfinite(s.hdop) ? s.hdop : 0.0;
@@ -46,16 +74,48 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
     const double alt_m = std::isfinite(s.alt_m) ? s.alt_m : 0.0;
     const double speed_kph = std::isfinite(s.speed_kph) ? s.speed_kph : 0.0;
 
-    char buf[896];   // grew when position_source was added; snprintf result is checked below
+    // "fix" is non-null only while the position is TRUSTWORTHY. "last_known"
+    // is non-null whenever we have ever measured one, fix or no fix, carrying
+    // its real age -- the retention contract, in a field you have to ask for
+    // by name rather than one you trip over.
+    char fix_obj[384], last_obj[384];
+    const int fn = format_position(fix_obj, sizeof fix_obj, s.has_fix,
+                                   s, age, lat, lon, alt_m, speed_kph, hdop);
+    const int ln = format_position(last_obj, sizeof last_obj, ever_fixed,
+                                   s, age, lat, lon, alt_m, speed_kph, hdop);
+    if (fn < 0 || fn >= (int)sizeof fix_obj || ln < 0 || ln >= (int)sizeof last_obj) {
+        return "{\"class\":\"ERROR\",\"msg\":\"encode failed\"}";
+    }
+
+    // 2048: the nested objects roughly doubled the line. snprintf is checked
+    // below either way, so an undersized buffer fails safe -- but it fails by
+    // replacing every snapshot with an error, so the headroom is deliberate.
+    //
+    // ORDERING IS LOAD-BEARING: the flat fields come FIRST. json_get_* finds
+    // a key by plain substring search, so the first "lat": in the line wins.
+    // Move the nested objects above the flat fields and every client silently
+    // starts reading the nested copy. They stay last.
+    char buf[2048];
     const int n = snprintf(buf, sizeof buf,
         "{\"class\":\"FIX\",\"seq\":%llu,"
-        "\"device_present\":%s,\"serial_ok\":%s,\"hid_ok\":%s,"
+        "\"device_present\":%s,\"ext_ref_present\":%s,"
+        "\"serial_ok\":%s,\"hid_ok\":%s,"
         "\"gpsdo_locked\":%s,"
         "\"has_fix\":%s,\"fix_quality\":%d,\"satellites\":%d,\"hdop\":%.2f,"
         "\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.2f,\"speed_kph\":%.3f,"
-        "\"time_utc\":\"%s\",\"fix_age_ms\":%lld,"
-        "\"position_source\":\"%s\"}",
+        "\"time_utc\":\"%s\",\"fix_age_ms\":%lld,\"fix_mono_ms\":%lld,"
+        "\"position_source\":\"%s\","
+        "\"fix\":%s,\"last_known\":%s}",
         (unsigned long long)s.seq,
+        s.device_present ? "true" : "false",
+        // Same value, clearer name. device_present says nothing about WHICH
+        // device, and it is specifically "a Leo Bodnar is on USB" -- the
+        // signal a consumer uses to point an SDR at an external 10 MHz
+        // reference. A new reader seeing "device_present" in a struct full of
+        // GPS fields reads it as "a GPS is attached", which on a
+        // SparkFun-only rig would claim a reference that is not there. The
+        // old name stays on the wire and in the C++ Snapshot because WBR-GSM
+        // reads it and is not ours to change.
         s.device_present ? "true" : "false",
         s.serial_ok      ? "true" : "false",
         s.hid_ok         ? "true" : "false",
@@ -65,7 +125,9 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
         lat, lon, alt_m, speed_kph,
         escape(s.time_utc).c_str(),
         (long long)age,
-        escape(s.position_source).c_str());
+        (long long)s.fix_mono_ms,
+        escape(s.position_source).c_str(),
+        fix_obj, last_obj);
     if (n < 0 || n >= (int)sizeof buf) return "{\"class\":\"ERROR\",\"msg\":\"encode failed\"}";
     return std::string(buf, (size_t)n);
 }
@@ -156,6 +218,7 @@ bool snapshot_from_json(const std::string& line, Snapshot& out)
     // the safe reading, not a guess that it was the survey receiver.
     json_get_string(line, "position_source", s.position_source);
     if (json_get_int64(line, "fix_age_ms", i)) s.fix_age_ms = i;
+    if (json_get_int64(line, "fix_mono_ms", i)) s.fix_mono_ms = i;
 
     out = s;
     return true;

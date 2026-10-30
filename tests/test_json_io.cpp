@@ -62,7 +62,11 @@ static void test_all_false_round_trip()
     ASSERT_FALSE(b.has_fix);
     ASSERT_FALSE(b.serial_ok);
     ASSERT_FALSE(b.device_present);
-    ASSERT_EQ(b.fix_age_ms, (int64_t)0);   // never fixed: age reported as 0
+    // Never fixed is reported as -1, not 0. 0 is also what a fix that landed
+    // this millisecond reports, so it could not tell "no position ever" from
+    // "a position just arrived" -- and the discriminator the old comment
+    // pointed at, fix_mono_ms, was not on the wire at all.
+    ASSERT_EQ(b.fix_age_ms, (int64_t)-1);
 }
 
 static void test_class_field()
@@ -169,8 +173,11 @@ static void test_oversized_truncation()
     // Buffer overflow on very long time_utc field should produce ERROR class.
     wbr_gps::Snapshot a;
     a.has_fix = true;
-    // Create a time_utc that's very long (>700 bytes when formatted).
-    a.time_utc = std::string(750, 'x');
+    // Long enough to overflow the buffer, which grew to 2048 when the nested
+    // fix/last_known objects were added. Not reachable in practice -- the NMEA
+    // reader caps a line at 128 bytes -- but the encoder must fail loudly
+    // rather than emit a truncated line that is not valid JSON.
+    a.time_utc = std::string(2200, 'x');
 
     const std::string js = wbr_gps::snapshot_to_json(a, 0);
     std::string cls;
@@ -257,6 +264,126 @@ static void test_missing_position_source_reads_as_unknown()
     ASSERT_TRUE(b.time_utc == "123519.00");
 }
 
+
+// --- the nested shape -------------------------------------------------------
+
+// A position must be unreachable without its trust metadata. The flat lat/lon
+// are always present and always plausible, which makes the dangerous read the
+// convenient one; "fix" is null unless the position can be trusted, so the
+// safe read is the easy read.
+static void test_fix_object_is_null_without_a_trustworthy_position()
+{
+    wbr_gps::Snapshot a;                       // never fixed
+    std::string js = wbr_gps::snapshot_to_json(a, 5000);
+    ASSERT_TRUE(js.find("\"fix\":null") != std::string::npos);
+    ASSERT_TRUE(js.find("\"last_known\":null") != std::string::npos);
+
+    // A fix: both become objects.
+    a.has_fix     = true;
+    a.fix_quality = 1;
+    a.satellites  = 7;
+    a.lat         = 13.0028333;
+    a.lon         = 77.6798333;
+    a.fix_mono_ms = 4000;
+    a.position_source = wbr_gps::kPositionSourceUBlox;
+    js = wbr_gps::snapshot_to_json(a, 5000);
+    ASSERT_TRUE(js.find("\"fix\":{") != std::string::npos);
+    ASSERT_TRUE(js.find("\"last_known\":{") != std::string::npos);
+    ASSERT_TRUE(js.find("\"source\":\"u-blox\"") != std::string::npos);
+    ASSERT_TRUE(js.find("\"age_ms\":1000") != std::string::npos);
+}
+
+// THE RETENTION CONTRACT, in the shape that makes it safe. A receiver that has
+// gone blind keeps its last position -- but "fix" goes null while
+// "last_known" stays, carrying an honest age. A consumer reading .fix cannot
+// see the stale point at all; one that wants it has to ask for it by name.
+static void test_retained_position_moves_from_fix_to_last_known()
+{
+    wbr_gps::Snapshot a;
+    a.has_fix     = false;                 // went blind...
+    a.lat         = 13.0028333;            // ...but the position is retained
+    a.lon         = 77.6798333;
+    a.fix_mono_ms = 1000;
+    a.position_source = wbr_gps::kPositionSourceUBlox;
+
+    const std::string js = wbr_gps::snapshot_to_json(a, 61000);
+    ASSERT_TRUE(js.find("\"fix\":null") != std::string::npos);
+    ASSERT_TRUE(js.find("\"last_known\":{") != std::string::npos);
+    ASSERT_TRUE(js.find("\"age_ms\":60000") != std::string::npos);
+    // The flat fields still carry it, which is exactly the trap: a consumer
+    // reading .lat here gets a minute-old position with nothing to say so.
+    ASSERT_TRUE(js.find("\"lat\":13.0028333") != std::string::npos);
+}
+
+// FLAT FIELDS MUST COME FIRST, and this is load-bearing rather than cosmetic.
+// json_get_* finds a key by plain substring search, so the first "lat": in the
+// line wins. Move the nested objects above the flat ones and every existing
+// client silently starts reading the nested copy instead.
+static void test_flat_fields_precede_the_nested_objects()
+{
+    wbr_gps::Snapshot a;
+    a.has_fix = true;
+    a.lat = 1.0; a.lon = 2.0; a.fix_mono_ms = 1;
+    const std::string js = wbr_gps::snapshot_to_json(a, 2);
+
+    const size_t flat_lat = js.find("\"lat\":");
+    const size_t nested   = js.find("\"fix\":{");
+    ASSERT_TRUE(flat_lat != std::string::npos);
+    ASSERT_TRUE(nested   != std::string::npos);
+    ASSERT_TRUE(flat_lat < nested);
+
+    // And the round trip still reads the flat value, not the nested one.
+    wbr_gps::Snapshot b;
+    ASSERT_TRUE(wbr_gps::snapshot_from_json(js, b));
+    ASSERT_NEAR(b.lat, 1.0, 1e-9);
+}
+
+// device_present says nothing about WHICH device, and it means specifically
+// "a Leo Bodnar is on USB" -- the signal a consumer uses to point an SDR at an
+// external 10 MHz reference. ext_ref_present is the same value under a name
+// that says so. Both are emitted: WBR-GSM reads the old one and is not ours
+// to change.
+static void test_ext_ref_present_mirrors_device_present()
+{
+    wbr_gps::Snapshot a;
+    std::string js = wbr_gps::snapshot_to_json(a, 0);
+    ASSERT_TRUE(js.find("\"device_present\":false") != std::string::npos);
+    ASSERT_TRUE(js.find("\"ext_ref_present\":false") != std::string::npos);
+
+    a.device_present = true;
+    js = wbr_gps::snapshot_to_json(a, 0);
+    ASSERT_TRUE(js.find("\"device_present\":true") != std::string::npos);
+    ASSERT_TRUE(js.find("\"ext_ref_present\":true") != std::string::npos);
+}
+
+// fix_mono_ms is now on the wire. The old "distinguish never via fix_mono_ms"
+// comment promised a discriminator no socket client could actually see.
+static void test_fix_mono_ms_round_trips()
+{
+    wbr_gps::Snapshot a;
+    a.has_fix = true;
+    a.fix_mono_ms = 123456;
+    const std::string js = wbr_gps::snapshot_to_json(a, 123456);
+    wbr_gps::Snapshot b;
+    ASSERT_TRUE(wbr_gps::snapshot_from_json(js, b));
+    ASSERT_EQ(b.fix_mono_ms, (int64_t)123456);
+    ASSERT_EQ(b.fix_age_ms, (int64_t)0);    // a fix that landed just now
+}
+
+// An oversized position_source overflows the NESTED buffers before the outer
+// one, so that guard needs its own case.
+static void test_oversized_source_fails_in_the_nested_encoder()
+{
+    wbr_gps::Snapshot a;
+    a.has_fix = true;
+    a.fix_mono_ms = 1;
+    a.position_source = std::string(500, 'z');
+    const std::string js = wbr_gps::snapshot_to_json(a, 2);
+    std::string cls;
+    ASSERT_TRUE(wbr_gps::json_get_string(js, "class", cls));
+    ASSERT_STREQ(cls, "ERROR");
+}
+
 static void run_tests()
 {
     test_position_source_round_trips();
@@ -271,6 +398,12 @@ static void run_tests()
     test_scanner_helpers();
     test_non_finite_values();
     test_oversized_truncation();
+    test_fix_object_is_null_without_a_trustworthy_position();
+    test_retained_position_moves_from_fix_to_last_known();
+    test_flat_fields_precede_the_nested_objects();
+    test_ext_ref_present_mirrors_device_present();
+    test_fix_mono_ms_round_trips();
+    test_oversized_source_fails_in_the_nested_encoder();
     test_precision_non_round_values();
     test_non_finite_position();
 }

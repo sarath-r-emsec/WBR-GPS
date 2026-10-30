@@ -34,6 +34,11 @@ struct Snapshot {
     // and the SDR would be configured to run off a clock it does not have.
     // Which receiver supplies POSITION is a separate question -- see
     // position_source below.
+    //
+    // The WIRE also carries this as "ext_ref_present", same value, under a
+    // name that says what it means. This member keeps the old name because
+    // WBR-GSM reads Snapshot::device_present directly and that repo is not
+    // ours to change; new JSON consumers should prefer ext_ref_present.
     bool device_present = false;  // a Leo Bodnar is attached to USB at all
     // At least ONE receiver's port is held -- not necessarily the one
     // supplying position, and not a promise that it has a fix. With two
@@ -63,6 +68,10 @@ struct Snapshot {
     int64_t fix_mono_ms = 0;
 
     // Age of the fix in ms, computed when the snapshot is serialized.
+    // Milliseconds since the fix was measured, or -1 if there has never been
+    // one. NOT 0 for "never": 0 is also what a fix that landed this
+    // millisecond reports, so the two were indistinguishable. Computed at
+    // serialisation from fix_mono_ms, which is now also on the wire.
     int64_t fix_age_ms = 0;
 
     // Which receiver lat/lon came from: kPositionSourceUBlox (the SparkFun
