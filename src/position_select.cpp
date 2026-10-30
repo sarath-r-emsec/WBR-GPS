@@ -11,9 +11,15 @@ PositionPick select_position(const SelectInputs& in)
     // "Usable" rather than merely present: an HDOP of 0 means the receiver
     // reported none, which is not evidence of a bad fix and must not reject
     // it.
+    // Hysteresis on the threshold itself: lenient to KEEP the primary, strict
+    // to take it BACK. One threshold flapped on every sentence when the HDOP
+    // wandered across it.
+    const double limit = (in.previous == PositionPick::Fallback)
+                       ? kRecoverUsableHdop
+                       : kMaxUsableHdop;
     const bool primary_usable =
         in.primary_has_fix &&
-        (in.primary_hdop <= 0.0 || in.primary_hdop <= kMaxUsableHdop);
+        (in.primary_hdop <= 0.0 || in.primary_hdop <= limit);
 
     if (primary_usable) {
         // Hold off switching back until the primary has settled -- but only

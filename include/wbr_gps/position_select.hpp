@@ -46,6 +46,16 @@ enum class PositionPick {
 // between two co-located receivers the primary is still the one we want.
 inline constexpr double kMaxUsableHdop = 20.0;
 
+// ...and this much better before it is preferred AGAIN. Two thresholds, not
+// one, because a single one flaps: with the primary holding a fix throughout,
+// an HDOP wandering across the boundary -- 19.9, 20.3, 19.8, 20.5 -- flipped
+// the pick on every sentence. Measured, five for five. The handover dwell does
+// not damp it, because the dwell clock is keyed on has_fix and the primary
+// never lost its fix; only its USABILITY flipped. Which makes this the same
+// position_source oscillation the dwell was added to prevent, arriving by a
+// different door.
+inline constexpr double kRecoverUsableHdop = 15.0;
+
 // How long the primary must hold a fix before we switch BACK to it from the
 // fallback. See the asymmetry note on select_position().
 inline constexpr int64_t kHandoverDwellMs = 5000;

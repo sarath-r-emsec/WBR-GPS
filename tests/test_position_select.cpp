@@ -6,6 +6,7 @@ using wbr_gps::select_position;
 using wbr_gps::SelectInputs;
 using wbr_gps::kHandoverDwellMs;
 using wbr_gps::kMaxUsableHdop;
+using wbr_gps::kRecoverUsableHdop;
 
 // These cases are the seven real-world situations the previous design handled
 // as separate code paths, written out as the four booleans they actually are.
@@ -221,6 +222,78 @@ static void test_unreported_hdop_is_not_treated_as_poor()
     ASSERT_TRUE(select_position(a) == PositionPick::Primary);
 }
 
+
+// PIN THE CALIBRATION ITSELF.
+//
+// Every threshold assertion in this file used to be written RELATIVE to the
+// constant under test -- kMaxUsableHdop + 10.0, kHandoverDwellMs / 2 -- so the
+// test scaled with the constant and the value was a free variable.
+// Independent mutation testing demonstrated it: kMaxUsableHdop = 1e9 and
+// kHandoverDwellMs = 2 each passed the whole suite green, with the protection
+// they exist for silently disabled.
+//
+// These are calibration decisions, not arbitrary numbers. Changing one should
+// require changing this line too, deliberately, in the same commit.
+static void test_thresholds_are_calibrated_as_documented()
+{
+    ASSERT_TRUE(kMaxUsableHdop     == 20.0);
+    ASSERT_TRUE(kRecoverUsableHdop == 15.0);
+    ASSERT_TRUE(kHandoverDwellMs   == 5000);
+    // Recovery must be STRICTER than the drop, or there is no hysteresis.
+    ASSERT_TRUE(kRecoverUsableHdop < kMaxUsableHdop);
+}
+
+// The flapping itself, at absolute values either side of the boundary.
+static void test_hdop_wandering_the_boundary_does_not_flap()
+{
+    SelectInputs a;
+    a.primary_open = true;  a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = true;
+    a.primary_fix_held_ms = 60000;        // held a fix throughout
+    a.previous = PositionPick::Primary;
+
+    a.primary_hdop = 19.9; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+    a.previous = PositionPick::Primary;
+    a.primary_hdop = 20.3; ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    // Back under the DROP threshold, but not under the RECOVER one: it stays.
+    a.previous = PositionPick::Fallback;
+    a.primary_hdop = 19.8; ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.previous = PositionPick::Fallback;
+    a.primary_hdop = 16.0; ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    // Genuinely good again: taken back.
+    a.previous = PositionPick::Fallback;
+    a.primary_hdop = 14.0; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
+// Absolute values, so the test cannot scale with the constant.
+static void test_poor_geometry_rejected_at_absolute_values()
+{
+    SelectInputs a;
+    a.primary_open = true;  a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = true;
+    a.previous = PositionPick::Primary;
+
+    a.primary_hdop = 50.0;  ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_hdop = 21.0;  ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_hdop = 20.0;  ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+    a.primary_hdop = 2.5;   ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
+// Likewise the dwell, in absolute milliseconds.
+static void test_dwell_measured_in_absolute_milliseconds()
+{
+    SelectInputs a;
+    a.primary_open = true;  a.primary_has_fix  = true;
+    a.fallback_open = true; a.fallback_has_fix = true;
+    a.previous = PositionPick::Fallback;
+    a.primary_hdop = 1.0;
+
+    a.primary_fix_held_ms = 0;    ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_fix_held_ms = 100;  ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_fix_held_ms = 4999; ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_fix_held_ms = 5000; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+}
+
 static void run_tests()
 {
     test_alternating_fix_states_alternate_the_source();
@@ -229,6 +302,10 @@ static void run_tests()
     test_poor_geometry_does_not_win_over_a_clean_fallback();
     test_poor_geometry_still_beats_no_fallback_fix();
     test_unreported_hdop_is_not_treated_as_poor();
+    test_thresholds_are_calibrated_as_documented();
+    test_hdop_wandering_the_boundary_does_not_flap();
+    test_poor_geometry_rejected_at_absolute_values();
+    test_dwell_measured_in_absolute_milliseconds();
     test_primary_with_a_fix_wins();
     test_blind_primary_falls_back_to_a_fixed_fallback();
     test_primary_absent_uses_the_fallback();
