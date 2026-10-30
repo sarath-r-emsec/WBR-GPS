@@ -130,6 +130,32 @@ PY
 # with no coordination between repos.
 _wbr_gpsd_unmigrated_consumers() {
     local b out=""
+
+    # WITHOUT `strings` THIS GUARD FAILS OPEN, so refuse rather than guess.
+    #
+    # The comment below reasons about false POSITIVES -- an unrelated binary
+    # that happens to embed a tty path only declines to start the daemon, and
+    # everything keeps working as it did. But the guard failing the other way
+    # is not symmetric: a missing `strings` makes every scan come back empty,
+    # which reads as "everything is migrated", so the daemon claims the port
+    # and starves a consumer that still opens the device directly. That is the
+    # exact breakage this function exists to prevent. binutils is absent from
+    # plenty of minimal images.
+    #
+    # Reporting every caller as unmigrated keeps the failure in the safe
+    # direction: no daemon, and every program behaves as it did before
+    # wbr-gpsd existed.
+    if ! command -v strings >/dev/null 2>&1; then
+        for b in "$@"; do
+            [[ -n "$b" && -x "$b" ]] || continue
+            out+="${out:+, }$(basename "$b")"
+        done
+        if [[ -n "$out" ]]; then
+            echo "$out (cannot verify: 'strings' is not installed -- install binutils)"
+        fi
+        return 0
+    fi
+
     for b in "$@"; do
         [[ -n "$b" && -x "$b" ]] || continue
         if strings "$b" 2>/dev/null | grep -qE "/dev/ttyACM|serial/by-id"; then

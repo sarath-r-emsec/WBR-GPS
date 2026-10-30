@@ -97,11 +97,30 @@ static void test_selection_trusts_has_fix_so_main_must_clear_closed_stores()
     ASSERT_TRUE(select_position(in) == PositionPick::Primary);
 }
 
-static void test_selection_is_pure()
+// select_position must not CARRY state between calls.
+//
+// This used to assert select_position(in) == select_position(in), which is
+// satisfied by any deterministic function of its argument -- including one
+// with hidden statics, as long as they happened to agree twice running. Zero
+// signal. The property worth pinning is that an identical input produces an
+// identical answer even after the function has been driven through other
+// states in between, which a hidden latch would break.
+static void test_selection_carries_no_state_between_calls()
 {
-    SelectInputs in;
-    in.primary_open = true; in.fallback_open = true; in.fallback_has_fix = true;
-    ASSERT_TRUE(select_position(in) == select_position(in));
+    SelectInputs probe;
+    probe.primary_open = true; probe.fallback_open = true;
+    probe.fallback_has_fix = true;
+    const PositionPick first = select_position(probe);
+
+    // Drive it hard through every other outcome.
+    SelectInputs other;
+    other.primary_open = true; other.primary_has_fix = true; other.primary_hdop = 1.0;
+    select_position(other);
+    other.primary_hdop = 99.0; select_position(other);
+    other.previous = PositionPick::Fallback; select_position(other);
+    select_position(SelectInputs{});                       // the None case
+
+    ASSERT_TRUE(select_position(probe) == first);
 }
 
 // --- the alternation a reviewer traced ------------------------------------
@@ -315,7 +334,7 @@ static void run_tests()
     test_only_a_blind_fallback_names_the_fallback();
     test_nothing_attached_is_none();
     test_selection_trusts_has_fix_so_main_must_clear_closed_stores();
-    test_selection_is_pure();
+    test_selection_carries_no_state_between_calls();
 }
 
 TEST_MAIN

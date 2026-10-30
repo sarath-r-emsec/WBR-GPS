@@ -7,7 +7,28 @@
 #include <string>
 #include <vector>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
+
+// Every make_tmpdir() needs a matching removal. Six of the eight call sites
+// had none, so each run of this test left six directories in /tmp -- measured
+// at 394 of them on a development machine. Harmless individually, and exactly
+// the kind of thing that makes /tmp unusable over months.
+static void remove_tmpdir(const std::string& d)
+{
+    if (d.empty()) return;
+    DIR* dir = ::opendir(d.c_str());
+    if (dir != nullptr) {
+        struct dirent* e;
+        while ((e = ::readdir(dir)) != nullptr) {
+            const std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            ::unlink((d + "/" + n).c_str());
+        }
+        ::closedir(dir);
+    }
+    ::rmdir(d.c_str());
+}
 
 static std::string make_tmpdir()
 {
@@ -43,7 +64,7 @@ static void test_scan_finds_leo_bodnar()
 
     unlink((dir + "/usb-Some_Other_Vendor_Widget-if00").c_str());
     unlink((dir + "/usb-Leo_Bodnar_Electronics_LBE-1421_GPSDO_Locked_Clock_Source_0C7BB81010E5-if00").c_str());
-    rmdir(dir.c_str());
+    remove_tmpdir(dir);
 }
 
 static void test_scan_is_case_insensitive()
@@ -54,7 +75,7 @@ static void test_scan_is_case_insensitive()
     const std::string found = wbr_gps::scan_by_id_for(dir.c_str(), "Leo_Bodnar");
     ASSERT_TRUE(!found.empty());
     unlink((dir + "/usb-leo_bodnar_lowercase-if00").c_str());
-    rmdir(dir.c_str());
+    remove_tmpdir(dir);
 }
 
 // --- position-source preference -------------------------------------------
@@ -74,6 +95,7 @@ static void test_position_prefers_ublox_over_leo_bodnar()
     const std::string got = wbr_gps::find_position_serial_in(dir.c_str(), &src);
     ASSERT_TRUE(got.find("u-blox") != std::string::npos);
     ASSERT_TRUE(src == wbr_gps::kPositionSourceUBlox);
+    remove_tmpdir(dir);
 }
 
 static void test_position_falls_back_to_leo_bodnar()
@@ -88,6 +110,7 @@ static void test_position_falls_back_to_leo_bodnar()
     // The fallback must SAY it is the fallback. A consumer logging a moving
     // survey relies on this to reject the row.
     ASSERT_TRUE(src == wbr_gps::kPositionSourceLeoBodnar);
+    remove_tmpdir(dir);
 }
 
 static void test_position_ublox_alone_is_used()
@@ -100,6 +123,7 @@ static void test_position_ublox_alone_is_used()
     const std::string got = wbr_gps::find_position_serial_in(dir.c_str(), &src);
     ASSERT_TRUE(got.find("u-blox") != std::string::npos);
     ASSERT_TRUE(src == wbr_gps::kPositionSourceUBlox);
+    remove_tmpdir(dir);
 }
 
 static void test_position_none_reports_unknown_not_a_guess()
@@ -114,6 +138,7 @@ static void test_position_none_reports_unknown_not_a_guess()
     // Cleared, not left holding a previous value -- an empty source is the
     // documented "do not trust this as a survey fix".
     ASSERT_TRUE(src.empty());
+    remove_tmpdir(dir);
 }
 
 // --- scan failure must be distinguishable from an empty directory ----------
@@ -139,6 +164,7 @@ static void test_empty_directory_reports_success_and_nothing_attached()
     const bool ok = wbr_gps::list_by_id_in(dir.c_str(), out);
     ASSERT_TRUE(ok);                  // "I looked, and nothing is there"
     ASSERT_TRUE(out.empty());
+    remove_tmpdir(dir);
 }
 
 static void test_listing_then_matching_finds_each_receiver()
@@ -157,6 +183,7 @@ static void test_listing_then_matching_finds_each_receiver()
     ASSERT_TRUE(wbr_gps::match_in_listing(out, "u-blox").find("u-blox") != std::string::npos);
     ASSERT_TRUE(wbr_gps::match_in_listing(out, "Leo_Bodnar").find("Leo_Bodnar") != std::string::npos);
     ASSERT_TRUE(wbr_gps::match_in_listing(out, "Garmin").empty());
+    remove_tmpdir(dir);
 }
 
 static void test_match_is_deterministic_not_readdir_order()

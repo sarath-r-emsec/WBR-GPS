@@ -304,8 +304,18 @@ static void test_hangup_does_not_leave_a_live_fix_behind()
     }, 1200, 25);
     ASSERT_TRUE(fix_dropped);
 
-    // And whatever is published must still never be mislabelled.
-    assert_label_matches_coordinates(c.snapshot());
+    // NOT assert_label_matches_coordinates here: it returns early when
+    // has_fix is false, which the assertion above just established, so the
+    // call did nothing at all. Check the thing that is actually claimable
+    // after a hangup -- whatever position survives is still attributed to the
+    // receiver that measured it, never relabelled onto the other one.
+    {
+        const wbr_gps::Snapshot s = c.snapshot();
+        if (!s.position_source.empty() && s.fix_mono_ms != 0) {
+            ASSERT_TRUE(s.position_source == wbr_gps::kPositionSourceUBlox);
+            ASSERT_TRUE(near_deg(s.lat, kUbloxLatDeg));
+        }
+    }
 
     d.stop();
 }
