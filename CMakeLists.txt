@@ -123,6 +123,13 @@ add_test(NAME watchdog_restarts
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_watchdog_restarts.sh
                  ${CMAKE_CURRENT_BINARY_DIR}/wbr-gpsd)
 
+# The other half of the lifetime guarantee: a launcher killed with -9 must
+# release the daemon. watchdog_restarts kills the DAEMON, which is a different
+# case and passed while this one was broken.
+add_test(NAME watchdog_releases_on_sigkill
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_watchdog_releases_on_sigkill.sh
+                 ${CMAKE_CURRENT_BINARY_DIR}/wbr-gpsd)
+
 add_executable(test_two_receivers tests/test_two_receivers.cpp)
 target_include_directories(test_two_receivers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_compile_definitions(test_two_receivers PRIVATE

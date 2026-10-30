@@ -213,7 +213,27 @@ wbr_gpsd_session_start() {
     # Not running: start watchdog + daemon, detached from this launcher's
     # process group so it survives us and is governed only by the holder count.
     setsid bash -c '
-        SOCK="$1"; HOLDERS="$2"; BIN="$3"; DIR="$4"
+        SOCK="$1"; HOLDERS="$2"; BIN="$3"; DIR="$4"; HFD="$5"
+
+        # DROP THE HOLDER LOCK THIS WATCHDOG JUST INHERITED.
+        #
+        # This line is the whole reason the -9 case works. A flock lives on
+        # the open file DESCRIPTION, not on the descriptor, so every process
+        # inheriting that descriptor shares the lock. The holder fd is opened
+        # WITHOUT FD_CLOEXEC on purpose, because drive-survey.sh replaces
+        # itself with the survey and the holder must survive that, and this
+        # watchdog is forked afterwards. Without the close below, the
+        # watchdog, the daemon it spawns and even its sleep all hold the
+        # launcher lock, so the prune test can never acquire it and a
+        # launcher killed with -9 pins the daemon FOREVER, holding the GPSDO
+        # with TIOCEXCL.
+        #
+        # That is the exact case the header above claims to survive, and it
+        # was a regression that arrived with the flock holders: the pid
+        # scheme they replaced handled -9 correctly. Found by adversarial
+        # testing, not by the suite, because check_watchdog_restarts.sh
+        # killed the DAEMON and never the launcher.
+        if [ -n "$HFD" ]; then eval "exec ${HFD}>&-" 2>/dev/null || true; fi
 
         start_daemon() {
             setpriv --pdeathsig TERM "$BIN" \
@@ -254,28 +274,48 @@ wbr_gpsd_session_start() {
             alive=0
             for f in "$HOLDERS"/*; do
                 [ -e "$f" ] || continue
-                # A LOCKED holder file is definitively alive. The kernel holds
-                # that lock and releases it on death by any means, including
-                # -9, so there is no pid to be reused and no EPERM to misread.
-                if ! flock -x -n "$f" true 2>/dev/null; then
+                # ALIVE REQUIRES BOTH: the file is LOCKED, and the pid in its
+                # name is still running. Neither alone is sufficient, and each
+                # covers the other failure.
+                #
+                # Lock alone is not enough. A flock lives on the open file
+                # description, so every child the launcher forks inherits it,
+                # and the holder fd is deliberately NOT close-on-exec --
+                # drive-survey.sh replaces itself with the survey and the lock
+                # has to survive that. A launcher killed with -9 therefore
+                # leaves any surviving child holding the lock, and the daemon
+                # stays pinned. Measured: a -9d launcher whose sleep outlived
+                # it kept the GPSDO held with TIOCEXCL indefinitely.
+                #
+                # Pid alone is not enough either, which is why the lock is
+                # here at all: a recycled pid keeps a dead holder looking
+                # alive, and a file named for ANY live pid -- touch
+                # holders/1 -- pinned the daemon under the old rule.
+                #
+                # Together they are tight. A forged file is unlocked. An
+                # orphaned child holds the lock but its parent pid is gone.
+                # A live launcher satisfies both, through an exec and all.
+                #
+                # Known gap: kill -0 on another user process returns EPERM and
+                # reads as dead. The runtime directory is owner-only, so only
+                # one account creates holders here and that cannot arise; it
+                # would need rethinking for a multi-user deployment.
+                pid=${f##*/}
+                case "$pid" in
+                    ""|*[!0-9]*) rm -f "$f"; continue ;;
+                esac
+                if ! flock -x -n "$f" true 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
                     alive=1
                     continue
                 fi
-                # UNLOCKED MEANS DEAD. No falling back to `kill -0` on the
-                # pid in the name, which was the old scheme and is wrong twice
-                # over: a recycled pid keeps a dead holder looking alive --
-                # the "device held by nothing" outcome the header claims can
-                # never happen -- and a file named "1", or any other live pid,
-                # pins the daemon forever whether or not it ever needed it.
-                #
-                # Evicting an unlocked file is also the right direction to be
-                # wrong in, which is the principle the whole scheme is built
-                # on: the failure is always "device released", never "device
-                # held by nothing".
+                # Failed either test, so: dead. Evicting is the right
+                # direction to be wrong in, and it is the principle the whole
+                # scheme rests on -- the failure is always "device released",
+                # never "device held by nothing".
                 #
                 # One consequence worth stating: a launcher still running from
-                # BEFORE this change holds no lock, so its holder is pruned
-                # and it loses the daemon mid-run. That is a one-off upgrade
+                # BEFORE the lock was introduced holds none, so its holder is
+                # pruned and it loses the daemon mid-run. A one-off upgrade
                 # cost, not a steady-state behaviour.
                 rm -f "$f"
             done
@@ -303,6 +343,7 @@ wbr_gpsd_session_start() {
             fi
         done
     ' _ "$WBR_GPSD_SOCK" "$WBR_GPSD_HOLDERS" "$bin" "$WBR_GPSD_DIR" \
+      "${WBR_GPSD_HOLDER_FD:-}" \
       >/dev/null 2>&1 &
     disown 2>/dev/null || true
 
