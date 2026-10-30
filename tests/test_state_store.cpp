@@ -137,21 +137,176 @@ static void test_bad_coords_rejected_at_parser()
 // snapshot read "has_fix=true, lat=<bench>, position_source=u-blox" -- a row
 // that passes the very filter position_source exists to provide.
 
+// A fully-populated payload, so a clear has something to fail to clear.
+static wbr_gps::Snapshot populated_position()
+{
+    wbr_gps::Snapshot s;
+    s.has_fix     = true;
+    s.fix_quality = 1;
+    s.satellites  = 7;
+    s.hdop        = 1.33;
+    s.lat         = 13.0028333;
+    s.lon         = 77.6798333;
+    s.alt_m       = 921.8;
+    s.speed_kph   = 4.5;
+    s.time_utc    = "045519.50";
+    s.fix_mono_ms = 1000;
+    return s;
+}
+
 static void test_invalidate_position_clears_the_fix_with_the_label()
 {
+    // THIS TEST USED TO PROVE NOTHING. It fed a sentence ending "*XX", which
+    // is not a valid hex checksum, so the parser rejected the line outright
+    // and the store was still at its zero-initialised default when
+    // invalidate_position() was called. Every assertion below then passed
+    // against a store nothing had ever written to -- including against an
+    // invalidate_position() that cleared no fields at all and only changed
+    // the label. Its own comment ("Whatever the parser made of that") conceded
+    // it never established the precondition.
+    //
+    // So: use the valid sentence this file already has, ASSERT the precondition
+    // first, and check every field the clear path touches -- not the four it
+    // used to. The guard in state_store.cpp shipped with hdop, alt_m and
+    // speed_kph missing and review caught it, not this suite; those three are
+    // now asserted by name.
     wbr_gps::StateStore st;
-    st.apply_nmea("$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,1.2,900.0,M,,M,,*XX",
-                  1000);
-    // Whatever the parser made of that, now relabel to a source that has told
-    // us nothing. The position must not survive the relabel.
+    st.apply_nmea(kGGA, 1000);
+
+    const wbr_gps::Snapshot& before = st.current();
+    ASSERT_TRUE(before.has_fix);              // precondition, not decoration
+    ASSERT_TRUE(before.lat != 0.0);
+    ASSERT_TRUE(before.lon != 0.0);
+    ASSERT_TRUE(before.hdop != 0.0);
+    ASSERT_TRUE(before.alt_m != 0.0);
+    ASSERT_TRUE(before.satellites != 0);
+    ASSERT_TRUE(before.fix_quality != 0);
+    ASSERT_TRUE(!before.time_utc.empty());
+
+    // Now relabel to a source that has told us nothing. The position must not
+    // survive the relabel.
     st.invalidate_position(wbr_gps::kPositionSourceUBlox);
+
     const wbr_gps::Snapshot& a = st.current();
     ASSERT_TRUE(a.position_source == wbr_gps::kPositionSourceUBlox);
     ASSERT_TRUE(!a.has_fix);
-    ASSERT_TRUE(a.lat == 0.0);
-    ASSERT_TRUE(a.lon == 0.0);
-    ASSERT_TRUE(a.satellites == 0);
     ASSERT_TRUE(a.fix_quality == 0);
+    ASSERT_TRUE(a.satellites  == 0);
+    ASSERT_TRUE(a.hdop        == 0.0);
+    ASSERT_TRUE(a.lat         == 0.0);
+    ASSERT_TRUE(a.lon         == 0.0);
+    ASSERT_TRUE(a.alt_m       == 0.0);
+    ASSERT_TRUE(a.speed_kph   == 0.0);
+    ASSERT_TRUE(a.time_utc.empty());
+    ASSERT_TRUE(a.fix_mono_ms == 0);
+}
+
+// The same clear, reached from a payload where EVERY field is non-zero.
+// apply_nmea cannot set speed_kph from a GGA, so the sentence-driven test
+// above cannot exercise it; adopt_position can.
+static void test_invalidate_clears_every_field_including_speed()
+{
+    wbr_gps::StateStore st;
+    st.adopt_position(populated_position(), wbr_gps::kPositionSourceLeoBodnar);
+    ASSERT_TRUE(st.current().speed_kph != 0.0);
+
+    st.invalidate_position("");
+    const wbr_gps::Snapshot& a = st.current();
+    ASSERT_TRUE(a.position_source.empty());
+    ASSERT_TRUE(!a.has_fix);
+    ASSERT_TRUE(a.speed_kph   == 0.0);
+    ASSERT_TRUE(a.hdop        == 0.0);
+    ASSERT_TRUE(a.alt_m       == 0.0);
+    ASSERT_TRUE(a.fix_mono_ms == 0);
+    ASSERT_TRUE(a.time_utc.empty());
+}
+
+// seq IS A CHANGE COUNTER, NOT A CLOCK.
+//
+// adopt_position is called unconditionally on every periodic tick, twice a
+// second. Without its no-change guard seq advanced every time, so
+// `changed = seq != last_seq` in main() was always true and every client got a
+// FIX line at tick rate whether or not anything had moved. That shipped. No
+// test called adopt_position twice with the same data, so removing the guard
+// entirely still passed the suite -- which is what this pins.
+static void test_adopt_position_is_a_no_op_when_nothing_changed()
+{
+    const wbr_gps::Snapshot base = populated_position();
+    wbr_gps::StateStore st;
+    st.adopt_position(base, wbr_gps::kPositionSourceUBlox);
+    const uint64_t after_first = st.seq();
+    ASSERT_TRUE(after_first > 0);
+
+    for (int i = 0; i < 8; ++i) {
+        st.adopt_position(base, wbr_gps::kPositionSourceUBlox);
+    }
+    ASSERT_EQ(st.seq(), after_first);
+}
+
+// ...and the converse, field by field. A field MISSING from the guard fails
+// its own row here, by name. This is the regression shape that got hdop,
+// alt_m and speed_kph: the guard and the copy are two hand-written lists, and
+// a new Snapshot field has to be added to both.
+static void test_adopt_position_wakes_clients_for_every_guarded_field()
+{
+    struct Row { const char* name; void (*mutate)(wbr_gps::Snapshot&); };
+    static const Row rows[] = {
+        {"has_fix",     [](wbr_gps::Snapshot& s) { s.has_fix     = !s.has_fix; }},
+        {"fix_quality", [](wbr_gps::Snapshot& s) { s.fix_quality += 1; }},
+        {"satellites",  [](wbr_gps::Snapshot& s) { s.satellites  += 1; }},
+        {"hdop",        [](wbr_gps::Snapshot& s) { s.hdop        += 0.5; }},
+        {"lat",         [](wbr_gps::Snapshot& s) { s.lat         += 0.001; }},
+        {"lon",         [](wbr_gps::Snapshot& s) { s.lon         += 0.001; }},
+        {"alt_m",       [](wbr_gps::Snapshot& s) { s.alt_m       += 1.0; }},
+        {"speed_kph",   [](wbr_gps::Snapshot& s) { s.speed_kph   += 1.0; }},
+        {"time_utc",    [](wbr_gps::Snapshot& s) { s.time_utc    = "045520.50"; }},
+        {"fix_mono_ms", [](wbr_gps::Snapshot& s) { s.fix_mono_ms += 1; }},
+    };
+
+    const wbr_gps::Snapshot base = populated_position();
+    for (const Row& r : rows) {
+        wbr_gps::StateStore st;
+        st.adopt_position(base, wbr_gps::kPositionSourceUBlox);
+        const uint64_t before = st.seq();
+
+        wbr_gps::Snapshot changed = base;
+        r.mutate(changed);
+        st.adopt_position(changed, wbr_gps::kPositionSourceUBlox);
+
+        if (st.seq() == before) {
+            std::fprintf(stderr,
+                         "FAIL: adopt_position ignored a change to %s -- the field is "
+                         "missing from the no-change guard\n", r.name);
+        }
+        ASSERT_TRUE(st.seq() != before);
+    }
+
+    // The label alone changing is a change too: same coordinates from a
+    // different receiver is a different claim.
+    wbr_gps::StateStore st;
+    st.adopt_position(base, wbr_gps::kPositionSourceUBlox);
+    const uint64_t before = st.seq();
+    st.adopt_position(base, wbr_gps::kPositionSourceLeoBodnar);
+    ASSERT_TRUE(st.seq() != before);
+}
+
+// invalidate_position is called on every tick while nothing is attached, and
+// carries the same guard for the same reason. Its guard fails in the WORSE
+// direction -- a field left out means a stale value survives a clear -- so a
+// no-op test matters here at least as much.
+static void test_invalidate_position_is_a_no_op_once_cleared()
+{
+    wbr_gps::StateStore st;
+    st.invalidate_position("");
+    const uint64_t after = st.seq();
+
+    for (int i = 0; i < 8; ++i) st.invalidate_position("");
+    ASSERT_EQ(st.seq(), after);
+
+    // A different label is still a change, even from an already-cleared state:
+    // "no receiver" and "this receiver, no fix" are different facts.
+    st.invalidate_position(wbr_gps::kPositionSourceUBlox);
+    ASSERT_TRUE(st.seq() != after);
 }
 
 static void test_adopt_position_takes_data_and_label_as_one()
@@ -190,6 +345,10 @@ static void test_position_source_change_advances_seq()
 static void run_tests()
 {
     test_invalidate_position_clears_the_fix_with_the_label();
+    test_invalidate_clears_every_field_including_speed();
+    test_adopt_position_is_a_no_op_when_nothing_changed();
+    test_adopt_position_wakes_clients_for_every_guarded_field();
+    test_invalidate_position_is_a_no_op_once_cleared();
     test_adopt_position_takes_data_and_label_as_one();
     test_position_source_change_advances_seq();
     test_seq_advances_only_on_change();
