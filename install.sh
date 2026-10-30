@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Install wbr-gpsd, its udev rules and its systemd unit. Requires root.
+# Install wbr-gpsd, its udev rules and its runtime directory. Requires root.
 #
 # Re-running this script will not corrupt or duplicate anything on disk --
-# install(1) overwrites, udevadm reload/trigger are stateless, `systemctl
-# enable` on an already-enabled unit is a no-op, and the 99-leobodnar.rules
-# supersession is guarded so it only fires once. But a rerun is NOT free
-# operationally: the final step below is an unconditional `systemctl
-# restart`, which BOUNCES A HEALTHY DAEMON AND DROPS EVERY CONNECTED CLIENT
-# even on a no-op reinstall where nothing on disk actually changed. That is
-# deliberate -- it is the only way to guarantee a rebuilt binary actually
-# gets deployed instead of an old one silently staying resident in memory
-# (see the comment above `restart` below) -- but it means you should not
-# re-run this casually against a daemon with live clients attached.
+# install(1) overwrites, udevadm reload/trigger are stateless, and the
+# 99-leobodnar.rules supersession is guarded so it only fires once.
+#
+# IT DOES NOT TOUCH A RUNNING DAEMON, and that is the thing to watch for.
+# This script used to end in an unconditional `systemctl restart`, which was
+# how a rebuilt binary actually reached memory. There is no unit any more, so
+# nothing here replaces a daemon that is already running: install a new
+# binary while one is up and the OLD code keeps serving every client until
+# the last holder goes away and the next launcher starts a fresh one.
+#
+# Measured, the hard way: a daemon left running across an install went on
+# publishing positions from a binary three commits behind, with the fixed one
+# sitting in /usr/local/bin unused. If you need the new build live now, stop
+# the daemon after installing and let the next launcher start it -- or check
+# `cmp /usr/local/bin/wbr-gpsd <(cat /proc/$(pgrep -x wbr-gpsd)/exe)`.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,12 +83,6 @@ udevadm verify "$HERE/udev/99-wbr-gps.rules" || {
 echo "==> installing binary"
 install -m 0755 "$BINARY" /usr/local/bin/wbr-gpsd
 
-echo "==> pre-flight: validating the systemd unit (binary now in place)"
-systemd-analyze verify "$HERE/systemd/wbr-gpsd.service" || {
-  echo "systemd-analyze verify failed -- not touching udev rules or the unit." >&2
-  exit 1
-}
-
 echo "==> installing udev rules"
 install -m 0644 "$HERE/udev/99-wbr-gps.rules" /etc/udev/rules.d/99-wbr-gps.rules
 # The old rule is superseded by ours; keep a backup rather than deleting.
@@ -96,30 +95,49 @@ udevadm control --reload-rules
 udevadm trigger --subsystem-match=tty --subsystem-match=hidraw
 
 echo "==> installing runtime directory config"
-# /run is tmpfs, so /run/wbr-gps does not survive a reboot. The daemon is now
-# started by a launcher running as an ordinary user, and an ordinary user
-# cannot create a directory in /run -- so systemd-tmpfiles makes it at boot.
-# 0775 root:dialout: dialout already owns /dev/ttyACM0, so anyone allowed to
-# read the device is allowed to serve it. No new privilege is granted.
-install -m 0644 "$HERE/tmpfiles/wbr-gps.conf" /etc/tmpfiles.d/wbr-gps.conf
-systemd-tmpfiles --create /etc/tmpfiles.d/wbr-gps.conf
-echo "    /run/wbr-gps: $(stat -c '%A %U:%G' /run/wbr-gps 2>/dev/null || echo MISSING)"
+# The daemon runs as an ordinary user and cannot create a directory in /run,
+# so systemd-tmpfiles makes it at boot. It must be OWNED by that user and NOT
+# group-writable -- see tmpfiles/wbr-gps.conf for what group write allowed.
+OPERATOR="${SUDO_USER:-${WBR_GPS_OPERATOR:-}}"
+if [[ -z "$OPERATOR" || "$OPERATOR" == "root" ]]; then
+  echo "Cannot tell which user will run the daemon." >&2
+  echo "Run this with sudo from that user's shell, or set WBR_GPS_OPERATOR=<user>." >&2
+  exit 1
+fi
+if ! id -u "$OPERATOR" >/dev/null 2>&1; then
+  echo "No such user: $OPERATOR" >&2
+  exit 1
+fi
+sed "s|@OPERATOR@|$OPERATOR|" "$HERE/tmpfiles/wbr-gps.conf" > /etc/tmpfiles.d/wbr-gps.conf
+chmod 0644 /etc/tmpfiles.d/wbr-gps.conf
+# --remove so a directory left from a previous install at the old, permissive
+# mode is corrected rather than kept.
+systemd-tmpfiles --remove --create /etc/tmpfiles.d/wbr-gps.conf
+echo "    /run/wbr-gps: $(stat -c '%A %U:%G' /run/wbr-gps 2>/dev/null || echo MISSING) (operator: $OPERATOR)"
 
-echo "==> installing systemd unit (NOT enabled)"
-install -m 0644 "$HERE/systemd/wbr-gpsd.service" /etc/systemd/system/wbr-gpsd.service
-systemctl daemon-reload
-# Deliberately NOT enabled. The daemon is started by whichever launcher needs
-# it (SIGINT, run_rtsa.sh) and dies with it, so the GPSDO is free whenever
-# nothing is using it -- which matters while some programs still open the
-# device directly and would get EBUSY from an idle daemon holding the port.
+echo "==> removing the systemd unit, if a previous install left one"
+# THE UNIT IS GONE, DELIBERATELY.
 #
-# The unit is still installed, so an always-on deployment is one command away
-# on a headless box with no GUI:
-#     sudo systemctl enable --now wbr-gpsd
-# Do that only once every consumer on the machine reads GPS from the daemon.
-systemctl disable wbr-gpsd.service >/dev/null 2>&1 || true
-systemctl stop    wbr-gpsd.service >/dev/null 2>&1 || true
-echo "    installed but not enabled (per-launcher model)"
+# Two lifetime mechanisms coexisted with nothing saying which won: this unit,
+# and the holder/watchdog refcount in tools/gpsd-session.sh. They disagree.
+# The unit holds the GPSDO whether or not anything needs it, which breaks
+# every consumer that still opens the device directly, and it ran as root --
+# turning a symlink in the runtime directory into root-level file clobbering.
+#
+# The supported model is the refcount: the daemon lives exactly as long as
+# some program needs it, is restarted if it dies while one still does, and
+# releases the device when the last one goes. An always-on deployment is a
+# different decision and should be made deliberately, not by enabling a unit
+# that happened to be lying on disk.
+if [[ -f /etc/systemd/system/wbr-gpsd.service ]]; then
+  systemctl disable wbr-gpsd.service >/dev/null 2>&1 || true
+  systemctl stop    wbr-gpsd.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/wbr-gpsd.service
+  systemctl daemon-reload
+  echo "    removed /etc/systemd/system/wbr-gpsd.service"
+else
+  echo "    none present"
+fi
 
 echo "==> automated smoke checks"
 # Poll rather than a flat sleep: a fixed `sleep 2` reports a false failure
@@ -147,9 +165,9 @@ sleep 1
 kill -9 "$SMOKE_PID" 2>/dev/null || true
 rm -rf "$SMOKE_DIR"
 if [[ "$active" -ne 1 ]]; then
-  echo "wbr-gpsd.service is not active 10s after restart -- installation left" >&2
-  echo "the system CONFIGURED (files installed, udev rules active) but the" >&2
-  echo "daemon would not start. Run it by hand to see why:" >&2
+  echo "the daemon did not come up within 10s -- installation left the system" >&2
+  echo "CONFIGURED (files installed, udev rules active) but wbr-gpsd would not" >&2
+  echo "start. Run it by hand to see why:" >&2
   echo "  /usr/local/bin/wbr-gpsd --socket /tmp/t.sock --lock /tmp/t.pid --group ''" >&2
   echo "Note: /dev/hidraw* for vendor 1dd2 is ALREADY retightened to 0660" >&2
   echo "group dialout (was 0666 under the old 99-leobodnar.rules) -- that took" >&2

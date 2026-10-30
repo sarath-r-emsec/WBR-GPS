@@ -54,8 +54,9 @@ cat <<EOF
        - install build/wbr-gpsd to /usr/local/bin
        - install udev/99-wbr-gps.rules to /etc/udev/rules.d (retightens
          /dev/hidraw* for vendor 1dd2 from 0666 to 0660 group dialout)
-       - install systemd/wbr-gpsd.service, enable it, and RESTART it
-         (bounces any wbr-gpsd already running and drops its clients)
+       - install the runtime-directory config, owned by you, mode 0750
+       - REMOVE /etc/systemd/system/wbr-gpsd.service if a previous install
+         left one (the daemon's lifetime is refcounted, not a service)
        - run install.sh's own automated smoke checks
      If this fails, the script stops here -- nothing below runs.
 

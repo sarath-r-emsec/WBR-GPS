@@ -78,8 +78,7 @@ That is the whole install. It puts four files in place:
 |------|---------|
 | `/usr/local/bin/wbr-gpsd` | the daemon |
 | `/etc/udev/rules.d/99-wbr-gps.rules` | creates `/dev/gpsdo`, sets `ID_MM_DEVICE_IGNORE=1` so ModemManager stops probing the port |
-| `/etc/tmpfiles.d/wbr-gps.conf` | recreates `/run/wbr-gps` at every boot, group-writable by `dialout`, so a launcher can create the socket without root |
-| `/etc/systemd/system/wbr-gpsd.service` | installed but **not enabled** — see below |
+| `/etc/tmpfiles.d/wbr-gps.conf` | recreates `/run/wbr-gps` at every boot, owned by the operator and mode `0750`, so a launcher can create the socket without root and nobody else can plant files beside it |
 
 **The daemon does not run as a service.** It is started by whichever launcher
 needs it (`bash SIGINT`, `./run_rtsa.sh`) and dies with it, including on
@@ -87,8 +86,14 @@ needs it (`bash SIGINT`, `./run_rtsa.sh`) and dies with it, including on
 while some programs still open the device directly and would get `EBUSY` from
 an idle daemon holding the port.
 
-The unit file is still installed, so an always-on deployment is one command
-away on a headless box with no GUI:
+**There is no systemd unit.** There used to be one, disabled, alongside the
+holder/watchdog refcount — two lifetime mechanisms with nothing saying which
+won. They disagree: the unit holds the GPSDO whether or not anything needs it,
+which breaks every consumer that still opens the device directly, and it ran as
+`root`, which turned a symlink in the runtime directory into root-level file
+clobbering. It is gone, and `install.sh` removes one left by a previous
+install. An always-on deployment is a different decision and should be made
+deliberately rather than by enabling a unit that happened to be lying on disk.
 
 ```bash
 sudo systemctl enable --now wbr-gpsd

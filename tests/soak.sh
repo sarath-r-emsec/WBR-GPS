@@ -14,10 +14,11 @@
 #                against the real device, in a temp dir, and tears it down
 #                on every exit path.
 #
-# In PROD mode the daemon runs as root (systemd unit: User=root -- see
-# systemd/wbr-gpsd.service). Reading another UID's /proc/PID/fd directory
-# needs to be that UID or have CAP_SYS_PTRACE; an unprivileged soak run
-# against PROD cannot list its fds and says so plainly rather than reporting
+# In PROD mode the daemon is whichever one a launcher started, running as
+# that launcher's user -- usually you, since there is no service and no root
+# daemon any more. Reading another UID's /proc/PID/fd directory needs to be
+# that UID or have CAP_SYS_PTRACE; a soak run against a daemon owned by
+# someone else cannot list its fds and says so plainly rather than reporting
 # a silently-wrong count. Run this script as root (or as whatever account
 # ends up owning the daemon, if one is ever provisioned -- see the comment
 # on User=root in the unit) to soak-test the installed PROD daemon.
@@ -106,13 +107,17 @@ fi
 echo "=== 1. choose PROD or SELF-HOSTED mode ==="
 MODE="SELF-HOSTED"
 SOCK=""
-if systemctl is-active --quiet wbr-gpsd.service 2>/dev/null && [[ -S /run/wbr-gps/gpsd.sock ]]; then
+# There is no service to ask any more: the daemon's lifetime is refcounted by
+# whichever launcher needs it. Detect a live one by its socket and its pid.
+PROD_PID="$(pgrep -f -- "--socket /run/wbr-gps/gpsd.sock" 2>/dev/null | head -1)"
+[[ -n "$PROD_PID" ]] || PROD_PID="$(pgrep -x wbr-gpsd 2>/dev/null | head -1)"
+if [[ -n "$PROD_PID" ]] && [[ -S /run/wbr-gps/gpsd.sock ]]; then
     MODE="PROD"
     SOCK="/run/wbr-gps/gpsd.sock"
-    PID="$(systemctl show -p MainPID --value wbr-gpsd.service)"
-    note "wbr-gpsd.service is active (pid $PID) -- soaking the real production daemon"
+    PID="$PROD_PID"
+    note "a daemon is live on /run/wbr-gps/gpsd.sock (pid $PID) -- soaking the real one"
 else
-    note "wbr-gpsd.service is not active (or not installed) -- this script has"
+    note "no daemon is live on /run/wbr-gps/gpsd.sock -- this script has"
     note "no root, so it starts its own instance against the real device."
     if [[ ! -e "$DEV" ]]; then
         fail "device $DEV does not exist -- is the Leo Bodnar plugged in?"
@@ -176,8 +181,12 @@ if ! FD0="$(ls "/proc/$PID/fd" 2>/dev/null | wc -l)" || [[ "$FD0" -eq 0 ]]; then
     exit 1
 fi
 RSS0="$(awk '/VmRSS/{print $2}' "/proc/$PID/status")"
+# There is no unit to ask for NRestarts any more. The daemon's identity IS its
+# pid: if it is ever restarted -- by the watchdog, or by anything else -- the
+# pid changes, which the poll below and the final check both detect. That
+# works identically for a launcher-started daemon and a hand-started one,
+# which is why the PROD/SELF-HOSTED split is gone from the restart checks.
 RESTARTS0=""
-[[ "$MODE" == "PROD" ]] && RESTARTS0="$(systemctl show -p NRestarts --value wbr-gpsd.service)"
 FD_LIMIT=$(( FD0 + N_WATCHERS + 5 ))   # +5: transient accept/negotiation slack
 echo "baseline: pid=$PID fds=$FD0 rss=${RSS0}kB restarts=${RESTARTS0:-n/a} fd_limit=$FD_LIMIT"
 
@@ -198,17 +207,10 @@ while [[ $(date +%s) -lt "$END" ]]; do
     (( SLEEP_LEFT > 0 )) && sleep "$SLEEP_LEFT"
     N_CHECKS=$(( N_CHECKS + 1 ))
 
-    if [[ "$MODE" == "PROD" ]]; then
-        CUR="$(systemctl show -p MainPID --value wbr-gpsd.service)"
-        if [[ "$CUR" != "$PID" ]]; then
-            fail "daemon restarted (was pid $PID, now $CUR)"
-            break
-        fi
-    else
-        if ! kill -0 "$PID" 2>/dev/null; then
-            fail "self-hosted daemon (pid $PID) is no longer running"
-            break
-        fi
+    if ! kill -0 "$PID" 2>/dev/null; then
+        CUR="$(pgrep -x wbr-gpsd 2>/dev/null | head -1)"
+        fail "daemon (pid $PID) is gone${CUR:+ -- a new one is running as pid $CUR}"
+        break
     fi
 
     FD="$(ls "/proc/$PID/fd" 2>/dev/null | wc -l)"
@@ -227,11 +229,10 @@ done
 
 echo "=== 5. final restart check ==="
 if [[ "$MODE" == "PROD" ]]; then
-    RESTARTS1="$(systemctl show -p NRestarts --value wbr-gpsd.service)"
-    if [[ "$RESTARTS1" == "$RESTARTS0" ]]; then
-        pass "NRestarts unchanged ($RESTARTS0 -> $RESTARTS1)"
+    if kill -0 "$PID" 2>/dev/null; then
+        pass "same daemon throughout (pid $PID never changed)"
     else
-        fail "NRestarts changed: $RESTARTS0 -> $RESTARTS1"
+        fail "daemon pid $PID did not survive the soak"
     fi
 else
     if kill -0 "$PID" 2>/dev/null; then

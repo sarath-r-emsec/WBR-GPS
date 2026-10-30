@@ -172,12 +172,10 @@ PROBE
 then
     MODE="PROD"
     SOCK="/run/wbr-gps/gpsd.sock"
-    if systemctl is-active --quiet wbr-gpsd.service 2>/dev/null; then
-        note "wbr-gpsd is running as a systemd service -- driving the real socket"
-    else
-        note "wbr-gpsd is running (started by a launcher, not systemd) -- driving"
-        note "the real socket. Leave that launcher up for the duration of this run."
-    fi
+    # No service to ask about: the daemon is always started by a launcher that
+    # needs it, and lives exactly as long as one does.
+    note "wbr-gpsd is running (started by a launcher) -- driving the real socket."
+    note "Leave that launcher up for the duration of this run."
 else
     note "no daemon is answering on /run/wbr-gps/gpsd.sock -- this script has"
     note "no root, so it starts its own instance against the real device."
