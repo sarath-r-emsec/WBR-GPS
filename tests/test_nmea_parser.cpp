@@ -45,21 +45,21 @@ static void test_checksum()
 static void test_coord()
 {
     double v = 0.0;
-    ASSERT_TRUE(wbr_gps::nmea_coord("1300.16956", 'N', v));
+    ASSERT_TRUE(wbr_gps::nmea_coord("1300.16956", 'N', wbr_gps::CoordAxis::Latitude, v));
     ASSERT_NEAR(v, 13.0028260, 1e-6);
-    ASSERT_TRUE(wbr_gps::nmea_coord("07740.79521", 'E', v));
+    ASSERT_TRUE(wbr_gps::nmea_coord("07740.79521", 'E', wbr_gps::CoordAxis::Longitude, v));
     ASSERT_NEAR(v, 77.6799202, 1e-6);
     // Southern and western hemispheres must come back negative.
-    ASSERT_TRUE(wbr_gps::nmea_coord("1300.16956", 'S', v));
+    ASSERT_TRUE(wbr_gps::nmea_coord("1300.16956", 'S', wbr_gps::CoordAxis::Latitude, v));
     ASSERT_NEAR(v, -13.0028260, 1e-6);
-    ASSERT_TRUE(wbr_gps::nmea_coord("07740.79521", 'W', v));
+    ASSERT_TRUE(wbr_gps::nmea_coord("07740.79521", 'W', wbr_gps::CoordAxis::Longitude, v));
     ASSERT_NEAR(v, -77.6799202, 1e-6);
     // Empty, short and bad-hemisphere fields must fail, not return 0.
-    ASSERT_FALSE(wbr_gps::nmea_coord("", 'N', v));
-    ASSERT_FALSE(wbr_gps::nmea_coord("12", 'N', v));
-    ASSERT_FALSE(wbr_gps::nmea_coord("1300.16956", 'X', v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("", 'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("12", 'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("1300.16956", 'X', wbr_gps::CoordAxis::Latitude, v));
     // Minutes >= 60 are impossible.
-    ASSERT_FALSE(wbr_gps::nmea_coord("1360.00000", 'N', v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("1360.00000", 'N', wbr_gps::CoordAxis::Latitude, v));
 }
 
 static void test_gga()
@@ -191,6 +191,92 @@ static void test_gga_claims_fix_but_bad_coordinates()
     ASSERT_FALSE(s.has_fix);
 }
 
+
+// --- the three defects an independent review found, pinned ------------------
+
+// One shared 180-degree bound served BOTH axes, so a corrupted latitude passed
+// at up to twice its legal range: "9959.9999,N" published latitude 99.99 with
+// has_fix true. The NMEA checksum is an 8-bit XOR, so roughly 1 corruption in
+// 256 arrives here carrying a valid one -- this is reachable, not theoretical.
+static void test_latitude_is_bounded_at_ninety()
+{
+    double v = 0.0;
+    ASSERT_FALSE(wbr_gps::nmea_coord("9959.9999", 'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("9000.0001", 'N', wbr_gps::CoordAxis::Latitude, v));
+    // The pole itself is legal.
+    ASSERT_TRUE(wbr_gps::nmea_coord("9000.0000", 'N', wbr_gps::CoordAxis::Latitude, v));
+    // The same magnitude is perfectly legal for LONGITUDE, which is the whole
+    // reason one shared bound could not express this.
+    ASSERT_TRUE(wbr_gps::nmea_coord("09959.9999", 'E', wbr_gps::CoordAxis::Longitude, v));
+}
+
+// strtod accepts a leading sign, hex floats and exponents. The minus is the
+// dangerous one: for a negative value floor(raw/100) rounds AWAY from zero, so
+// "-3000.0" gives deg=-30, min=0, v=-30 -- already negative before the
+// hemisphere letter is consulted, which then cannot set the sign. The result
+// was a SOUTHERN latitude published for a sentence that said 'N'.
+static void test_signed_and_exotic_coordinate_text_is_rejected()
+{
+    double v = 0.0;
+    ASSERT_FALSE(wbr_gps::nmea_coord("-3000.0",   'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("+3000.0",   'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("0x1p4",     'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("1e3.0",     'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("13 0.1695", 'N', wbr_gps::CoordAxis::Latitude, v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("1300.16.9", 'N', wbr_gps::CoordAxis::Latitude, v));
+    // A plain unsigned reading still works.
+    ASSERT_TRUE(wbr_gps::nmea_coord("1300.16956", 'N', wbr_gps::CoordAxis::Latitude, v));
+}
+
+// Checking only that the hemisphere is one of NSEW accepted a sentence whose
+// latitude and longitude fields had been transposed, silently, with both
+// values in range.
+static void test_hemisphere_must_match_the_axis()
+{
+    double v = 0.0;
+    ASSERT_FALSE(wbr_gps::nmea_coord("1300.16956",  'E', wbr_gps::CoordAxis::Latitude,  v));
+    ASSERT_FALSE(wbr_gps::nmea_coord("07740.79521", 'N', wbr_gps::CoordAxis::Longitude, v));
+}
+
+// `fix_quality > 0` counted dead reckoning (6), manual input (7) and
+// simulation (8) as surveyed fixes.
+static void test_only_measured_qualities_count_as_a_fix()
+{
+    for (int q = 1; q <= 5; ++q) {
+        ASSERT_TRUE(wbr_gps::nmea_quality_is_a_fix(q));   // GPS, DGPS, PPS, RTK fixed/float
+    }
+    ASSERT_FALSE(wbr_gps::nmea_quality_is_a_fix(0));      // invalid
+    ASSERT_FALSE(wbr_gps::nmea_quality_is_a_fix(6));      // dead reckoning
+    ASSERT_FALSE(wbr_gps::nmea_quality_is_a_fix(7));      // manual input
+    ASSERT_FALSE(wbr_gps::nmea_quality_is_a_fix(8));      // simulation
+    ASSERT_FALSE(wbr_gps::nmea_quality_is_a_fix(-1));
+}
+
+// End to end: the coordinates below are perfectly well-formed and would be
+// accepted on their own. Only the quality field says they were EXTRAPOLATED
+// rather than measured, and that alone must keep has_fix false -- otherwise a
+// receiver coasting in dead reckoning writes invented positions into a survey
+// file with nothing to mark them.
+static void test_dead_reckoning_gga_is_not_published_as_a_fix()
+{
+    wbr_gps::Snapshot s;
+    const std::string dr =
+        with_checksum("$GPGGA,123519.00,1300.1700,N,07740.7900,E,6,06,1.2,900.0,M,,M,,");
+    wbr_gps::nmea_apply(dr, s, 1000);
+    ASSERT_TRUE(!s.has_fix);
+    ASSERT_TRUE(s.lat == 0.0);
+    ASSERT_TRUE(s.lon == 0.0);
+
+    // The identical sentence at quality 1 IS a fix, so the test cannot pass by
+    // the sentence simply being malformed.
+    wbr_gps::Snapshot ok;
+    const std::string good =
+        with_checksum("$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,1.2,900.0,M,,M,,");
+    wbr_gps::nmea_apply(good, ok, 1000);
+    ASSERT_TRUE(ok.has_fix);
+    ASSERT_TRUE(ok.lat > 12.9 && ok.lat < 13.1);
+}
+
 static void run_tests()
 {
     test_checksum();
@@ -203,6 +289,11 @@ static void run_tests()
     test_gp_and_gn_talkers();
     test_non_finite_hdop_and_altitude();
     test_gga_claims_fix_but_bad_coordinates();
+    test_latitude_is_bounded_at_ninety();
+    test_signed_and_exotic_coordinate_text_is_rejected();
+    test_hemisphere_must_match_the_axis();
+    test_only_measured_qualities_count_as_a_fix();
+    test_dead_reckoning_gga_is_not_published_as_a_fix();
 }
 
 TEST_MAIN

@@ -35,12 +35,66 @@ bool nmea_checksum_ok(const std::string& line)
     return cs == (unsigned)std::strtoul(hex.c_str(), nullptr, 16);
 }
 
-bool nmea_coord(const std::string& field, char hemi, double& out)
+// An NMEA coordinate field is UNSIGNED DDDMM.mmmm text; the hemisphere letter
+// carries the sign. strtod is far more permissive than that: it accepts a
+// leading '-' or '+', hex floats ("0x1p4") and exponents ("1e3"). The minus is
+// the dangerous one. For a negative raw value floor(raw/100) rounds AWAY from
+// zero, so "-3000.0" gives deg=-30, min=0, v=-30 -- and because v is already
+// negative the hemisphere letter never gets to set the sign. A field of
+// "-3000.0" with hemisphere 'N' published 30 degrees SOUTH for a northern fix.
+// Validate the shape before trusting strtod with it.
+static bool nmea_unsigned_decimal(const std::string& s)
+{
+    bool seen_dot = false, seen_digit = false;
+    for (const char c : s) {
+        if (c == '.') {
+            if (seen_dot) return false;
+            seen_dot = true;
+        } else if (c >= '0' && c <= '9') {
+            seen_digit = true;
+        } else {
+            return false;
+        }
+    }
+    return seen_digit;
+}
+
+// atoi is undefined behaviour on overflow and silently accepts a leading sign
+// and trailing junk. These fields are small unsigned counts; parse them as
+// such and treat anything else as absent.
+static bool nmea_small_uint(const std::string& s, int& out)
+{
+    if (s.empty() || s.size() > 4) return false;
+    int v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    out = v;
+    return true;
+}
+
+bool nmea_quality_is_a_fix(int quality)
+{
+    return quality >= 1 && quality <= 5;
+}
+
+bool nmea_coord(const std::string& field, char hemi, CoordAxis axis, double& out)
 {
     // DDMM.MMMM needs at least 4 characters. Reject short fields instead of
     // letting strtod return 0 and pass as a valid fix on the equator.
     if (field.size() < 4) return false;
-    if (hemi != 'N' && hemi != 'S' && hemi != 'E' && hemi != 'W') return false;
+    if (!nmea_unsigned_decimal(field)) return false;
+
+    // The hemisphere letter must match the axis. Checking only that it is one
+    // of NSEW accepted a sentence whose latitude and longitude fields had been
+    // transposed, silently, with both values in range.
+    const bool is_lat = axis == CoordAxis::Latitude;
+    if (is_lat) {
+        if (hemi != 'N' && hemi != 'S') return false;
+    } else {
+        if (hemi != 'E' && hemi != 'W') return false;
+    }
 
     char* end = nullptr;
     const double raw = std::strtod(field.c_str(), &end);
@@ -53,7 +107,11 @@ bool nmea_coord(const std::string& field, char hemi, double& out)
 
     double v = deg + min / 60.0;
     if (hemi == 'S' || hemi == 'W') v = -v;
-    if (std::fabs(v) > 180.0) return false;
+    // Latitude is bounded at 90, longitude at 180. One shared 180 check let
+    // "9959.9999,N" publish as latitude 99.99 with has_fix true. The NMEA
+    // checksum is an 8-bit XOR, so roughly 1 corruption in 256 reaches here
+    // with a valid checksum.
+    if (std::fabs(v) > (is_lat ? 90.0 : 180.0)) return false;
 
     out = v;
     return true;
@@ -90,8 +148,11 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
         if (f.size() < 10) return ParseResult::Rejected;
 
         snap.time_utc    = f[1];
-        snap.fix_quality = std::atoi(f[6].c_str());
-        snap.satellites  = std::atoi(f[7].c_str());
+        int quality = 0, sats = 0;
+        if (!nmea_small_uint(f[6], quality)) quality = 0;
+        if (!nmea_small_uint(f[7], sats))    sats    = 0;
+        snap.fix_quality = quality;
+        snap.satellites  = sats;
         const double hdop = std::strtod(f[8].c_str(), nullptr);
         snap.hdop        = std::isfinite(hdop) ? hdop : 0.0;
 
@@ -100,9 +161,9 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
         // fix_quality claims a fix AND both coordinates decode successfully.
         // A quality field claiming a fix while coordinates are garbage is
         // contradictory data; trusting the claim over the data is the bug.
-        if (snap.fix_quality > 0 && !f[3].empty() && !f[5].empty() &&
-            nmea_coord(f[2], f[3][0], lat) &&
-            nmea_coord(f[4], f[5][0], lon)) {
+        if (nmea_quality_is_a_fix(snap.fix_quality) && !f[3].empty() && !f[5].empty() &&
+            nmea_coord(f[2], f[3][0], CoordAxis::Latitude,  lat) &&
+            nmea_coord(f[4], f[5][0], CoordAxis::Longitude, lon)) {
             snap.has_fix     = true;
             snap.lat         = lat;
             snap.lon         = lon;
