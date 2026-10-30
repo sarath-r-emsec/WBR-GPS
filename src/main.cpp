@@ -16,6 +16,7 @@
 
 #include "wbr_gps/device_presence.hpp"
 #include "wbr_gps/position_select.hpp"
+#include "wbr_gps/receiver_paths.hpp"
 #include "wbr_gps/gps_types.hpp"
 #include "wbr_gps/hid_source.hpp"
 #include "wbr_gps/serial_source.hpp"
@@ -660,33 +661,23 @@ int main(int argc, char** argv)
             // results feed both the open decision and the published label, so
             // nothing is scanned twice for different purposes. An earlier
             // comment here claimed "one scan"; a reviewer counted.
-            std::string primary_path, fallback_path;
-            const char* primary_src_hint   = kPositionSourceUBlox;
-            const char* fallback_src_hint  = kPositionSourceLeoBodnar;
-            bool        paths_known        = true;
-            if (opt.serial_path.empty()) {
-                if (!scan_ok && !scan_blind_logged) {
-                // The cause is already logged by list_by_id. This is the
-                // CONSEQUENCE, which previously lived only in a source
-                // comment no operator reads.
-                //
-                // Logged once per OUTAGE, not once per process: the latch is
-                // cleared just below the moment a scan succeeds again.
-                //
-                // An earlier version called this condition "permanent on the
-                // machines where it occurs" and worded the message to match,
-                // promising that a u-blox plugged in later would NOT be
-                // auto-discovered. That was wrong twice over.
-                // /dev/serial/by-id does not exist at all while no serial
-                // device is attached, so the ordinary cause is "nothing
-                // plugged in yet" -- transient, and the normal state of a
-                // daemon started before its hardware. And the scan is retried
-                // every tick, so discovery resumes by itself: verified on the
-                // bench by unplugging both receivers and replugging one, which
-                // opened by name on the very next scan. Sending an operator to
-                // --serial to fix something that fixes itself is the expensive
-                // direction to be wrong in, so the message now states only
-                // what is true and says how to tell the two causes apart.
+            // The by-id scan failing is worth saying out loud, once per
+            // outage. The cause is already logged by list_by_id; this is the
+            // CONSEQUENCE, which previously lived only in a source comment no
+            // operator reads.
+            //
+            // An earlier version called this condition "permanent on the
+            // machines where it occurs" and worded the message to match,
+            // promising that a u-blox plugged in later would NOT be
+            // auto-discovered. That was wrong twice over.
+            // /dev/serial/by-id does not exist at all while no serial device
+            // is attached, so the ordinary cause is "nothing plugged in yet"
+            // -- transient, and the normal state of a daemon started before
+            // its hardware. And the scan is retried every tick, so discovery
+            // resumes by itself: verified on the bench by unplugging both
+            // receivers and replugging one, which opened by name on the very
+            // next scan.
+            if (opt.serial_path.empty() && !scan_ok && !scan_blind_logged) {
                 std::fprintf(stderr,
                              "[wbr-gpsd] by-id unreadable: nothing can be found by name, so only "
                              "%s is tried until a scan succeeds. With no receiver attached yet this "
@@ -699,62 +690,18 @@ int main(int argc, char** argv)
                 scan_blind_logged = false;
             }
 
-            // A FAILED listing is ambiguous, and the two readings need
-                // opposite responses:
-                //
-                //   transient failure (EMFILE, a brief permissions blip)
-                //     -> change nothing. Tearing down an attached receiver
-                //        because a directory could not be opened is the bug
-                //        review found.
-                //   permanent absence (no by-id udev rules, a container, an
-                //   image without them)
-                //     -> the compiled-in path must still be tried, or the
-                //        daemon opens nothing forever. That was the OTHER bug
-                //        review found, and gating the fallback behind a
-                //        successful scan reintroduced it in a new form.
-                //
-                // One scan cannot distinguish them, so the tie-breaker is
-                // whether we currently hold a receiver. Holding one, a failed
-                // scan is treated as transient and nothing is touched.
-                // Holding nothing, there is no healthy state to protect and
-                // the default path is worth trying.
-                const bool holding_any = primary.src.fd() >= 0 || fallback.src.fd() >= 0;
-                paths_known   = scan_ok || !holding_any;
-                primary_path  = scan_ok ? match_in_listing(by_id, "u-blox")     : std::string();
-                fallback_path = scan_ok ? match_in_listing(by_id, "Leo_Bodnar") : std::string();
-                if (primary_path.empty() && fallback_path.empty() && paths_known) {
-                    // NO by-id ENTRIES AT ALL. Not the same as "no receiver":
-                    // a device without ID_SERIAL, a container, or an image
-                    // without the by-id udev rules gives an empty directory
-                    // while /dev/gpsdo works perfectly. The single-receiver
-                    // version fell back to the compiled-in path here; losing
-                    // that in the rewrite meant the daemon opened nothing and
-                    // published nothing on such a machine, forever. Found by
-                    // review. The device cannot be identified this way, so
-                    // its source stays unknown rather than guessed.
-                    // kDefaultSerialPath is /dev/gpsdo -- the LEO BODNAR's
-                    // udev symlink -- so it belongs in the FALLBACK slot, not
-                    // the survey slot. An earlier version put it in primary,
-                    // which would have published the bench GPSDO's position
-                    // as the survey receiver's. Its identity still cannot be
-                    // confirmed without by-id, so the source stays unknown.
-                    //
-                    // NOTE: on this machine every by-id-derived signal is
-                    // blind. device_present is left as last known (false at
-                    // startup), so gsm_monitor will not switch the SDR to a
-                    // 10 MHz reference that is in fact present and being
-                    // read. Raised by review; fixing that needs a presence
-                    // check that does not depend on by-id, which is a
-                    // separate change.
-                    fallback_path     = kDefaultSerialPath;
-                    fallback_src_hint = "";
-                }
-            } else {
-                // --serial pins one device: exactly one receiver, no second
-                // port. Classified ONCE, below, at open.
-                primary_path     = opt.serial_path;
-                primary_src_hint = nullptr;      // means "classify the path"
-            }
+            // Which path each slot should open, and what to call it. Pure,
+            // and tested in tests/test_receiver_paths.cpp -- it used to live
+            // inline here, where every rule in it was reachable only by
+            // running the daemon against real /dev entries.
+            const bool holding_any = primary.src.fd() >= 0 || fallback.src.fd() >= 0;
+            const ReceiverPaths paths =
+                resolve_receiver_paths(by_id, scan_ok, opt.serial_path, holding_any);
+            const std::string& primary_path      = paths.primary_path;
+            const std::string& fallback_path     = paths.fallback_path;
+            const char* const  primary_src_hint  = paths.primary_src_hint;
+            const char* const  fallback_src_hint = paths.fallback_src_hint;
+            const bool         paths_known       = paths.paths_known;
 
             auto service = [&](Receiver& r, const std::string& path, const char* src_hint) {
                 if (path.empty()) {

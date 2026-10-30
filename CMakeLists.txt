@@ -28,6 +28,7 @@ add_library(wbr_gps_core STATIC
   src/serial_source.cpp
   src/device_presence.cpp
   src/position_select.cpp
+  src/receiver_paths.cpp
   src/hid_source.cpp
   src/server.cpp
   src/client.cpp
@@ -69,6 +70,11 @@ add_executable(test_position_select tests/test_position_select.cpp)
 target_include_directories(test_position_select PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(test_position_select PRIVATE wbr_gps_core)
 add_test(NAME position_select COMMAND test_position_select)
+
+add_executable(test_receiver_paths tests/test_receiver_paths.cpp)
+target_include_directories(test_receiver_paths PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_receiver_paths PRIVATE wbr_gps_core)
+add_test(NAME receiver_paths COMMAND test_receiver_paths)
 
 add_executable(test_hid_source tests/test_hid_source.cpp)
 target_include_directories(test_hid_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
