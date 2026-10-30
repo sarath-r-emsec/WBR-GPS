@@ -2,6 +2,70 @@
 
 namespace wbr_gps {
 
+namespace {
+
+// THE ONE LIST.
+//
+// The two no-change guards and the two copies used to be hand-enumerated
+// field lists -- four lists for one concept -- and they had already failed
+// twice. Once as the adopt-every-tick bug below. Once with hdop, alt_m and
+// speed_kph missing from invalidate_position's guard, so a clear returned
+// early still carrying the fields the guard had forgotten. Review caught
+// both; the test suite caught neither, because nothing called either function
+// twice or checked a field the guard omitted.
+//
+// Everything belonging to the position payload now appears here exactly once,
+// and both the comparison and the copy are generated from it. A new Snapshot
+// field cannot reach one and miss the other.
+//
+// position_source is deliberately NOT in this list. It is the label, not the
+// payload, and both callers handle it beside the copy -- "the same
+// coordinates from a different receiver" is a change, not a no-op.
+//
+// Snapshot stays FLAT rather than nesting these in a sub-struct, which would
+// be the tidier shape: WBR-GSM compiles against this header and reads s.lat,
+// s.has_fix, s.fix_quality and the rest directly, and that repo is not ours
+// to change.
+template <class Fn>
+void each_position_member(Fn&& fn)
+{
+    fn(&Snapshot::has_fix);
+    fn(&Snapshot::fix_quality);
+    fn(&Snapshot::satellites);
+    fn(&Snapshot::hdop);
+    fn(&Snapshot::lat);
+    fn(&Snapshot::lon);
+    fn(&Snapshot::alt_m);
+    fn(&Snapshot::speed_kph);
+    fn(&Snapshot::time_utc);
+    fn(&Snapshot::fix_mono_ms);
+}
+
+// The double comparisons are exact ON PURPOSE, not sloppily: both sides
+// originate from the same parsed NMEA text with no arithmetic on the path, so
+// "unchanged" means bit-identical, and an epsilon compare here would suppress
+// real slow movement.
+//
+// That rests on an invariant worth stating plainly, because nothing enforces
+// it: the moment anyone puts smoothing, unit conversion or dead reckoning
+// between the parser and this function, exact compare silently becomes
+// "always different" and seq becomes a clock again.
+bool position_equal(const Snapshot& a, const Snapshot& b)
+{
+    bool same = true;
+    each_position_member([&](auto member) {
+        if (!(a.*member == b.*member)) same = false;
+    });
+    return same;
+}
+
+void copy_position(const Snapshot& from, Snapshot& to)
+{
+    each_position_member([&](auto member) { to.*member = from.*member; });
+}
+
+} // namespace
+
 ParseResult StateStore::apply_nmea(const std::string& line, int64_t now_mono_ms)
 {
     const ParseResult r = nmea_apply(line, snap_, now_mono_ms);
@@ -47,68 +111,36 @@ void StateStore::adopt_position(const Snapshot& from, const std::string& source)
 {
     // No-op when nothing actually changed, like every other setter here.
     //
-    // The double comparisons are exact on purpose, NOT sloppy: both sides
-    // originate from the same parsed NMEA text, so "unchanged" means
-    // bit-identical. An epsilon compare here would suppress real movement.
-    // Without this guard seq advanced on every periodic tick -- adopt is now
+    // Without this guard seq advanced on every periodic tick -- adopt is
     // called unconditionally, twice a second -- so `changed = seq != last_seq`
     // in main() was always true and every client got a FIX line at the tick
-    // rate whether or not anything had moved. seq is a change counter, and
+    // rate whether or not anything had moved. seq is a change counter and
     // clients use it as one; it must not become a clock.
-    if (snap_.position_source == source &&
-        snap_.has_fix     == from.has_fix     &&
-        snap_.fix_quality == from.fix_quality &&
-        snap_.satellites  == from.satellites  &&
-        snap_.hdop        == from.hdop        &&
-        snap_.lat         == from.lat         &&
-        snap_.lon         == from.lon         &&
-        snap_.alt_m       == from.alt_m       &&
-        snap_.speed_kph   == from.speed_kph   &&
-        snap_.time_utc    == from.time_utc    &&
-        snap_.fix_mono_ms == from.fix_mono_ms) {
-        return;
-    }
-    snap_.has_fix     = from.has_fix;
-    snap_.fix_quality = from.fix_quality;
-    snap_.satellites  = from.satellites;
-    snap_.hdop        = from.hdop;
-    snap_.lat         = from.lat;
-    snap_.lon         = from.lon;
-    snap_.alt_m       = from.alt_m;
-    snap_.speed_kph   = from.speed_kph;
-    snap_.time_utc    = from.time_utc;
-    snap_.fix_mono_ms = from.fix_mono_ms;
+    if (snap_.position_source == source && position_equal(snap_, from)) return;
+
+    copy_position(from, snap_);
     snap_.position_source = source;
     bump();
 }
 
 void StateStore::invalidate_position(const std::string& source)
 {
+    // A clear is just adopting the payload's ZERO VALUE, which is the whole
+    // point of writing it this way: this function no longer carries a field
+    // list of its own, so the defect it shipped with -- a guard missing hdop,
+    // alt_m and speed_kph, letting a clear return early still holding them --
+    // is not expressible any more.
+    //
     // Same no-op guard, same reason: this is called every tick while nothing
     // is attached, and an already-cleared snapshot must not keep bumping seq.
-    // Every field the clear path below touches must appear here, or a
-    // snapshot that matches a partial guard returns early still carrying the
-    // fields the guard forgot. Review caught hdop/alt_m/speed_kph missing.
-    if (snap_.position_source == source && !snap_.has_fix &&
-        snap_.fix_quality == 0 && snap_.satellites == 0 &&
-        snap_.hdop == 0.0 && snap_.lat == 0.0 && snap_.lon == 0.0 &&
-        snap_.alt_m == 0.0 && snap_.speed_kph == 0.0 &&
-        snap_.time_utc.empty() && snap_.fix_mono_ms == 0) {
-        return;
-    }
+    //
     // Zeroed, not retained. A "last known position" is only meaningful while
     // attributed to the receiver that measured it; once the label changes it
     // is worse than nothing.
-    snap_.has_fix     = false;
-    snap_.fix_quality = 0;
-    snap_.satellites  = 0;
-    snap_.hdop        = 0.0;
-    snap_.lat         = 0.0;
-    snap_.lon         = 0.0;
-    snap_.alt_m       = 0.0;
-    snap_.speed_kph   = 0.0;
-    snap_.time_utc.clear();
-    snap_.fix_mono_ms = 0;
+    static const Snapshot cleared{};
+    if (snap_.position_source == source && position_equal(snap_, cleared)) return;
+
+    copy_position(cleared, snap_);
     snap_.position_source = source;
     bump();
 }
