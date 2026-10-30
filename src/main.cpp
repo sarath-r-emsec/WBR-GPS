@@ -638,12 +638,31 @@ int main(int argc, char** argv)
                 if (!scan_ok && !scan_blind_logged) {
                 // The cause is already logged by list_by_id. This is the
                 // CONSEQUENCE, which previously lived only in a source
-                // comment no operator reads. Said once, because this
-                // condition is permanent on the machines where it occurs.
+                // comment no operator reads.
+                //
+                // Logged once per OUTAGE, not once per process: the latch is
+                // cleared just below the moment a scan succeeds again.
+                //
+                // An earlier version called this condition "permanent on the
+                // machines where it occurs" and worded the message to match,
+                // promising that a u-blox plugged in later would NOT be
+                // auto-discovered. That was wrong twice over.
+                // /dev/serial/by-id does not exist at all while no serial
+                // device is attached, so the ordinary cause is "nothing
+                // plugged in yet" -- transient, and the normal state of a
+                // daemon started before its hardware. And the scan is retried
+                // every tick, so discovery resumes by itself: verified on the
+                // bench by unplugging both receivers and replugging one, which
+                // opened by name on the very next scan. Sending an operator to
+                // --serial to fix something that fixes itself is the expensive
+                // direction to be wrong in, so the message now states only
+                // what is true and says how to tell the two causes apart.
                 std::fprintf(stderr,
-                             "[wbr-gpsd] by-id unreadable: receivers can only be found at %s, "
-                             "and a u-blox plugged in later will not be auto-discovered "
-                             "(use --serial). Leo Bodnar presence still comes from hidraw.\n",
+                             "[wbr-gpsd] by-id unreadable: nothing can be found by name, so only "
+                             "%s is tried until a scan succeeds. With no receiver attached yet this "
+                             "is expected and discovery resumes on its own; if one IS attached, this "
+                             "machine has no by-id udev rules and --serial is needed. Leo Bodnar "
+                             "presence still comes from hidraw.\n",
                              kDefaultSerialPath);
                 scan_blind_logged = true;
             } else if (scan_ok) {
