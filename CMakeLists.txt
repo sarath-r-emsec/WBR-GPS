@@ -111,6 +111,12 @@ add_test(NAME client COMMAND test_client)
 # a u-blox and a Leo Bodnar via --by-id-dir. The only test that exercises the
 # fallback slot at all -- every other daemon test passes --serial, which makes
 # main.cpp service the primary alone.
+# The watchdog's supervise-and-release loop is bash inside a setsid'd
+# subshell, so only a runtime test can reach it.
+add_test(NAME watchdog_restarts
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_watchdog_restarts.sh
+                 ${CMAKE_CURRENT_BINARY_DIR}/wbr-gpsd)
+
 add_executable(test_two_receivers tests/test_two_receivers.cpp)
 target_include_directories(test_two_receivers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_compile_definitions(test_two_receivers PRIVATE

@@ -40,6 +40,14 @@
 # the kernel kill the daemon -- so a launcher dying by any means eventually
 # releases the device without anything having to run in that launcher.
 #
+# IT ALSO SUPERVISES. While any holder is still alive the watchdog restarts a
+# daemon that has died, giving up only after ten consecutive failures. Without
+# this the watchdog exited the moment the daemon went away, so a crash
+# mid-survey cost the position for the whole rest of the drive -- nothing was
+# left watching, and drive-survey.sh had already exec`d into the survey. The
+# systemd unit has Restart=always, but the path a survey actually takes used
+# the watchdog, so in practice the supervised path was the one nobody ran.
+#
 # The watchdog is setsid'd so it is not in any launcher's process group and
 # does not die with the first one. If the watchdog itself is killed, the daemon
 # dies with it via pdeathsig: the failure direction is always "device
@@ -186,13 +194,43 @@ wbr_gpsd_session_start() {
     # process group so it survives us and is governed only by the holder count.
     setsid bash -c '
         SOCK="$1"; HOLDERS="$2"; BIN="$3"; DIR="$4"
-        setpriv --pdeathsig TERM "$BIN" \
-            --socket "$SOCK" --lock "$DIR/wbr-gpsd.pid" --group "" \
-            >/dev/null 2>&1 &
-        DPID=$!
+
+        start_daemon() {
+            setpriv --pdeathsig TERM "$BIN" \
+                --socket "$SOCK" --lock "$DIR/wbr-gpsd.pid" --group "" \
+                >/dev/null 2>&1 &
+            DPID=$!
+        }
+
+        # Dead means dead. A child that has exited but not been reaped still
+        # answers kill -0, and supervision must not rest on bash happening to
+        # reap background children on SIGCHLD: a zombie read as "alive" is a
+        # daemon that never comes back.
+        daemon_dead() {
+            kill -0 "$DPID" 2>/dev/null || return 0
+            case "$(ps -o stat= -p "$DPID" 2>/dev/null | tr -d " ")" in
+                ""|Z*) return 0 ;;
+                *)     return 1 ;;
+            esac
+        }
+
+        start_daemon
+        fails=0
         while :; do
             sleep 1
-            kill -0 "$DPID" 2>/dev/null || exit 0     # daemon gone; nothing to guard
+
+            # HOLDERS FIRST, and that ordering is the fix.
+            #
+            # This loop used to ask "is the daemon alive?" first and exit if it
+            # was not. So a daemon that died mid-survey was simply gone for the
+            # rest of the drive: the watchdog left, nothing restarted it, and
+            # drive-survey.sh had already exec`d into gsm_monitor so nothing
+            # re-checked. Every remaining row logged lat=-1 with only
+            # service_ok=false to show for it. The systemd unit has
+            # Restart=always -- but the path a survey actually takes had no
+            # supervision at all, which is the worse half of having written
+            # both. Who still NEEDS the daemon decides everything here, so it
+            # is the question asked first.
             alive=0
             for f in "$HOLDERS"/*; do
                 [ -e "$f" ] || continue
@@ -203,6 +241,24 @@ wbr_gpsd_session_start() {
             if [ "$alive" -eq 0 ]; then
                 kill -TERM "$DPID" 2>/dev/null
                 exit 0                                 # pdeathsig backstops this
+            fi
+
+            # Someone still needs it. If it died, bring it back.
+            if daemon_dead; then
+                wait "$DPID" 2>/dev/null                # reap, ignore status
+                fails=$((fails + 1))
+                if [ "$fails" -gt 10 ]; then
+                    # Ten failures in ten seconds is not a crash to ride out,
+                    # it is a daemon that cannot run here -- a missing device
+                    # node, a bad argument, a port taken by something else.
+                    # Spinning forever would hide that. Giving up keeps the
+                    # failure direction "device released", same as every other
+                    # exit from this loop.
+                    exit 1
+                fi
+                start_daemon
+            else
+                fails=0
             fi
         done
     ' _ "$WBR_GPSD_SOCK" "$WBR_GPSD_HOLDERS" "$bin" "$WBR_GPSD_DIR" \
