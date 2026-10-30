@@ -83,6 +83,14 @@ struct Options {
     std::string hid_path;                        // empty: auto-discover
     std::string lock_path   = "/run/wbr-gps/wbr-gpsd.pid";
     std::string group       = "dialout";         // empty: leave ownership alone
+    // Empty: scan the compiled-in /dev/serial/by-id. An override exists so the
+    // TWO-RECEIVER path can be driven by a test: with --serial the daemon
+    // services only the primary slot, so every test that pinned a path pinned
+    // the single-receiver one, and selection, handover, attribution and the
+    // capture-source choice had no automated coverage at all. A directory of
+    // symlinks named like real by-id entries makes two ptys look like a u-blox
+    // and a Leo Bodnar. Not intended for production use.
+    std::string by_id_dir;
     int         baud        = kDefaultBaud;
     int64_t     stale_ms    = kDefaultStaleMs;
 };
@@ -94,6 +102,7 @@ void usage(std::FILE* out, const char* argv0)
     std::fprintf(out,
         "Usage: %s [--socket PATH] [--serial PATH] [--baud N] [--hid PATH]\n"
         "          [--lock PATH] [--group NAME] [--stale-ms N] [--foreground]\n"
+        "          [--by-id-dir PATH]\n"
         "\n"
         "The daemon always runs in the foreground; --foreground is accepted\n"
         "for clarity in a systemd Type=simple unit and does nothing.\n"
@@ -123,7 +132,7 @@ ParseOutcome parse_args(int argc, char** argv, Options& o)
         const bool takes_value =
             a == "--socket" || a == "--serial" || a == "--hid" ||
             a == "--lock"   || a == "--group"  || a == "--baud" ||
-            a == "--stale-ms";
+            a == "--stale-ms" || a == "--by-id-dir";
         if (!takes_value) {
             std::fprintf(stderr, "[wbr-gpsd] unknown argument: %s\n", a.c_str());
             return ParseOutcome::Error;
@@ -149,6 +158,9 @@ ParseOutcome parse_args(int argc, char** argv, Options& o)
                 return ParseOutcome::Error;
             }
             o.baud = (int)n;
+        }
+        else if (a == "--by-id-dir") {
+            o.by_id_dir = v;
         }
         else if (a == "--stale-ms") {
             int64_t n = 0;
@@ -581,7 +593,9 @@ int main(int argc, char** argv)
             // last known and no receiver is touched. "I could not look" is
             // not evidence of absence.
             std::vector<std::string> by_id;
-            const bool scan_ok = list_by_id(by_id);
+            const bool scan_ok = opt.by_id_dir.empty()
+                               ? list_by_id(by_id)
+                               : list_by_id_in(opt.by_id_dir.c_str(), by_id);
 
             // PRESENCE DOES NOT DEPEND ON by-id.
             //

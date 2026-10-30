@@ -107,6 +107,18 @@ target_link_libraries(test_client PRIVATE wbr_gps_core util pthread)
 add_dependencies(test_client wbr-gpsd)
 add_test(NAME client COMMAND test_client)
 
+# Two-receiver test: launches the real wbr-gpsd against TWO ptys presented as
+# a u-blox and a Leo Bodnar via --by-id-dir. The only test that exercises the
+# fallback slot at all -- every other daemon test passes --serial, which makes
+# main.cpp service the primary alone.
+add_executable(test_two_receivers tests/test_two_receivers.cpp)
+target_include_directories(test_two_receivers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(test_two_receivers PRIVATE
+  WBR_GPSD_PATH="${CMAKE_CURRENT_BINARY_DIR}/wbr-gpsd")
+target_link_libraries(test_two_receivers PRIVATE wbr_gps_core util pthread)
+add_dependencies(test_two_receivers wbr-gpsd)
+add_test(NAME two_receivers COMMAND test_two_receivers)
+
 add_executable(test_concurrency tests/test_concurrency.cpp)
 target_include_directories(test_concurrency PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_compile_definitions(test_concurrency PRIVATE
