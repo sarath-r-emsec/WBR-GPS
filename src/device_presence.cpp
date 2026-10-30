@@ -16,8 +16,6 @@ namespace wbr_gps {
 
 namespace {
 constexpr const char* kByIdDir = "/dev/serial/by-id";
-// Shared by every scan call site; see the reset below.
-bool g_scan_fail_logged = false;
 
 std::string upper(std::string s)
 {
@@ -27,28 +25,46 @@ std::string upper(std::string s)
 }
 } // namespace
 
-std::string scan_by_id_for(const char* dir, const char* needle)
+// Open a by-id directory, reporting a failure at most once per outage.
+//
+// The latch is passed IN, one per call site. It used to be a single mutable
+// global shared by both scans, so a failure logged by one suppressed the
+// other's first report and a success in one cleared the other's latch --
+// whichever ran second could have its outage silently swallowed. The two
+// scans are independent and their reporting state has to be too.
+//
+// "The scan failed" and "nothing is attached" both returned "" with no trace,
+// so an operator asking why position_source is empty while both receivers are
+// plugged in had nothing to go on. Logged once per outage rather than once
+// per call: this runs on every periodic tick, and logging every failure would
+// flood the journal. Raised by review.
+//
+// Reset on success, so the NEXT failure is reported too. The flag was once a
+// function-local static that was never cleared, which made "once per outage"
+// mean once per PROCESS: a by-id directory that failed at startup, recovered,
+// then failed again hours into a drive test reported the second failure
+// nowhere at all. A function-local static is fine -- it was the missing reset
+// that was wrong, not the storage.
+DIR* open_by_id_dir(const char* dir, bool& fail_logged)
 {
     DIR* d = ::opendir(dir);
     if (!d) {
-        // "The scan failed" and "nothing is attached" both returned "" with no
-        // trace, so an operator asking why position_source is empty while both
-        // receivers are plugged in had nothing to go on. Logged once per
-        // outage -- this runs on every periodic tick, so logging every failure
-        // would flood the journal. Raised by review.
-        if (!g_scan_fail_logged) {
+        if (!fail_logged) {
             std::fprintf(stderr, "[wbr-gps] cannot scan %s: %s\n",
                          dir, std::strerror(errno));
-            g_scan_fail_logged = true;
+            fail_logged = true;
         }
-        return "";
+        return nullptr;
     }
-    // Reset on success, so the next failure is reported too. The flag used to
-    // be a function-local static that was never cleared, which made "logged
-    // once per outage" mean once per PROCESS: a by-id directory that failed at
-    // startup, recovered, then failed again hours into a drive test reported
-    // the second failure nowhere at all. Found by review.
-    g_scan_fail_logged = false;
+    fail_logged = false;
+    return d;
+}
+
+std::string scan_by_id_for(const char* dir, const char* needle)
+{
+    static bool fail_logged = false;
+    DIR* d = open_by_id_dir(dir, fail_logged);
+    if (!d) return "";
 
     const std::string want = upper(needle);
     std::string result;
@@ -77,16 +93,9 @@ std::string scan_by_id_for(const char* dir, const char* needle)
 bool list_by_id_in(const char* dir, std::vector<std::string>& out)
 {
     out.clear();
-    DIR* d = ::opendir(dir);
-    if (!d) {
-        if (!g_scan_fail_logged) {
-            std::fprintf(stderr, "[wbr-gps] cannot scan %s: %s\n",
-                         dir, std::strerror(errno));
-            g_scan_fail_logged = true;
-        }
-        return false;                 // NOT the same as "nothing attached"
-    }
-    g_scan_fail_logged = false;
+    static bool fail_logged = false;
+    DIR* d = open_by_id_dir(dir, fail_logged);
+    if (!d) return false;             // NOT the same as "nothing attached"
     struct dirent* ent;
     while ((ent = ::readdir(d)) != nullptr) {
         const std::string name = ent->d_name;
