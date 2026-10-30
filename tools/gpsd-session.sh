@@ -168,7 +168,27 @@ wbr_gpsd_session_start() {
     # held-by-nothing device. Raised by an independent audit after an earlier
     # version of this comment claimed the race was eliminated.
     mkdir -p "$WBR_GPSD_HOLDERS" 2>/dev/null || true
-    : >"$WBR_GPSD_HOLDERS/$$" 2>/dev/null || true
+    local _hf="$WBR_GPSD_HOLDERS/$$"
+    if : >"$_hf" 2>/dev/null; then
+        # AND HOLD A SHARED LOCK ON IT for as long as this process lives.
+        #
+        # A pid is not a handle. Pruning by `kill -0 <name>` is wrong in two
+        # opposite directions: a recycled pid keeps a dead holder's file
+        # looking alive, which is the "device held by nothing" outcome the
+        # comment above claims cannot happen; and kill -0 on another user's
+        # live process fails with EPERM, which reads as dead and evicts a
+        # holder that is still running.
+        #
+        # A flock has neither problem. The kernel drops it when the holder
+        # dies by ANY means, including -9, with nothing to poll and nothing to
+        # misread. Verified that the descriptor survives the exec in
+        # drive-survey.sh, which is what makes this usable here at all.
+        #
+        # Append, not truncate: the file already exists from the line above,
+        # so this open cannot fail and take the launcher down with it.
+        exec {WBR_GPSD_HOLDER_FD}>>"$_hf"
+        flock -s "$WBR_GPSD_HOLDER_FD" 2>/dev/null || true
+    fi
     WBR_GPSD_HELD=1
 
     # Refuse to claim the device if it would starve a consumer that still opens
@@ -234,9 +254,30 @@ wbr_gpsd_session_start() {
             alive=0
             for f in "$HOLDERS"/*; do
                 [ -e "$f" ] || continue
-                pid=${f##*/}
-                # A holder killed with -9 never removed its file. Prune it.
-                if kill -0 "$pid" 2>/dev/null; then alive=1; else rm -f "$f"; fi
+                # A LOCKED holder file is definitively alive. The kernel holds
+                # that lock and releases it on death by any means, including
+                # -9, so there is no pid to be reused and no EPERM to misread.
+                if ! flock -x -n "$f" true 2>/dev/null; then
+                    alive=1
+                    continue
+                fi
+                # UNLOCKED MEANS DEAD. No falling back to `kill -0` on the
+                # pid in the name, which was the old scheme and is wrong twice
+                # over: a recycled pid keeps a dead holder looking alive --
+                # the "device held by nothing" outcome the header claims can
+                # never happen -- and a file named "1", or any other live pid,
+                # pins the daemon forever whether or not it ever needed it.
+                #
+                # Evicting an unlocked file is also the right direction to be
+                # wrong in, which is the principle the whole scheme is built
+                # on: the failure is always "device released", never "device
+                # held by nothing".
+                #
+                # One consequence worth stating: a launcher still running from
+                # BEFORE this change holds no lock, so its holder is pruned
+                # and it loses the daemon mid-run. That is a one-off upgrade
+                # cost, not a steady-state behaviour.
+                rm -f "$f"
             done
             if [ "$alive" -eq 0 ]; then
                 kill -TERM "$DPID" 2>/dev/null
@@ -278,6 +319,10 @@ wbr_gpsd_session_start() {
 # "stop the daemon" -- it is "I no longer need it". The watchdog decides.
 wbr_gpsd_session_stop() {
     [[ "$WBR_GPSD_HELD" == "1" ]] || return 0
+    if [[ -n "${WBR_GPSD_HOLDER_FD:-}" ]]; then
+        exec {WBR_GPSD_HOLDER_FD}>&- 2>/dev/null || true
+        WBR_GPSD_HOLDER_FD=
+    fi
     rm -f "$WBR_GPSD_HOLDERS/$$" 2>/dev/null || true
     WBR_GPSD_HELD=0
 }

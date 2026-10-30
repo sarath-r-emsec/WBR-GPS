@@ -53,6 +53,38 @@ done
 echo "  restarted as pid $restarted"
 _wbr_gpsd_answering || fail "restarted daemon is not answering"
 
+# --- a forged, unlocked holder must not pin the daemon --------------------
+#
+# The old scheme pruned by `kill -0 <filename>`, so `touch holders/1` held the
+# daemon open forever: pid 1 is always alive. Same for any live pid, and a
+# recycled pid did it by accident. A holder is now proven by a LOCK, so an
+# unlocked file is evicted whatever it is called.
+HOLDERS="$(dirname "$WBR_GPSD_SOCK")/holders"
+
+# The forged name must be a pid that is ALIVE AND OURS. Neither "1" nor a
+# made-up number discriminates: kill -0 on pid 1 fails with EPERM for an
+# unprivileged watchdog, and a nonexistent pid fails outright -- so both get
+# pruned even by the old, broken pid-based rule, and a test using them passes
+# against the defect it is meant to catch. Measured: it did.
+sleep 600 &
+DECOY=$!
+: >"$HOLDERS/$DECOY"
+kill -0 "$DECOY" 2>/dev/null || fail "decoy process is not alive"
+echo "  planted an unlocked holder named for live pid $DECOY"
+
+pruned=""
+for _ in $(seq 1 20); do
+    sleep 0.5
+    [[ -e "$HOLDERS/$DECOY" ]] || { pruned=1; break; }
+done
+kill -9 "$DECOY" 2>/dev/null
+wait "$DECOY" 2>/dev/null
+[[ -n "$pruned" ]] || fail "an unlocked holder naming a live pid pinned the daemon -- pid-based pruning is back"
+echo "  pruned: a holder is proven by its lock, not by its name"
+# ...and OUR holder, which does hold a lock, survived all of that.
+kill -0 "$restarted" 2>/dev/null || fail "daemon died while a real holder was alive"
+echo "  the real, locked holder was left alone"
+
 # --- and the release path must still work ---------------------------------
 wbr_gpsd_session_stop
 gone=""

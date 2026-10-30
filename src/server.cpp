@@ -81,7 +81,14 @@ bool Server::acquire_singleton(const std::string& lock_path)
         return false;
     }
 
-    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    // O_NOFOLLOW: the runtime directory is shared, and following a symlink
+    // here would let whoever planted it choose the file that gets ftruncate'd
+    // and written below. The directory is now owner-only, so this is
+    // defence in depth rather than the primary control -- but the primary
+    // control is a file mode on another machine's filesystem, and this is one
+    // flag.
+    const int fd = ::open(lock_path.c_str(),
+                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) {
         std::fprintf(stderr, "[wbr-gpsd] open %s: %s\n",
                      lock_path.c_str(), std::strerror(errno));
