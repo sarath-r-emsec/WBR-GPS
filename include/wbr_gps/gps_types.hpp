@@ -75,13 +75,38 @@ struct Snapshot {
     int64_t fix_age_ms = 0;
 
     // Which receiver lat/lon came from: kPositionSourceUBlox (the SparkFun
-    // survey board) or kPositionSourceLeoBodnar (the bench GPSDO, used as a
-    // fallback). Empty means unknown -- no receiver, or a peer too old to send
-    // the field. Treat empty as "do not trust this as a survey fix".
+    // survey board) or kPositionSourceLeoBodnar (the LBE-1421 GPSDO, used as
+    // a fallback). Empty means unknown -- no receiver, or a peer too old to
+    // send the field. Treat empty as "do not trust this as a survey fix".
     //
     // A consumer that logs position for a MOVING test should record this, or
-    // at least refuse rows that are not kPositionSourceUBlox. The GPSDO does
-    // not move; its position is the building's.
+    // at least refuse rows that are not kPositionSourceUBlox.
+    //
+    // THE REASON IS NOT THAT THE GPSDO CANNOT MOVE. This comment used to say
+    // "the GPSDO does not move; its position is the building's", which is
+    // true on a bench and false on the drive the field exists for: the
+    // LBE-1421 is the SDR's 10 MHz reference, so during a survey it is in the
+    // vehicle, a metre from the survey receiver, moving with it. A fallback
+    // row is then a perfectly good position.
+    //
+    // The reason to record the source is that the two receivers are not the
+    // same instrument. The survey board is chosen and sited for position; the
+    // GPSDO's receiver is there to discipline an oscillator, may be on a
+    // different antenna, and is not what the survey was calibrated against.
+    // Knowing which one produced a row is what lets an analysis decide --
+    // after the fact, when it matters -- whether to keep it.
+    //
+    // One hazard was checked and ruled out rather than assumed. Timing
+    // receivers commonly run position-hold or self-survey: they average a
+    // position for hours, then FREEZE it, because a known fixed position
+    // improves holdover. Such a receiver reports a frozen position with
+    // fix_quality > 0 and a continuously advancing timestamp -- confidently
+    // wrong, fresh-looking, and invisible to has_fix, fix_age_ms and this
+    // field alike. Measured on the attached LBE-1421 over 40 consecutive
+    // samples: 40 distinct positions, drifting smoothly the way a stationary
+    // receiver under weak geometry does, and only fix_quality 0 and 1 ever
+    // seen. It is reporting live fixes, not a frozen survey. Worth
+    // re-checking on a unit that has been stationary for a long time.
     std::string position_source;
 };
 

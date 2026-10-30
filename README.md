@@ -86,6 +86,8 @@ needs it (`bash SIGINT`, `./run_rtsa.sh`) and dies with it, including on
 while some programs still open the device directly and would get `EBUSY` from
 an idle daemon holding the port.
 
+Why this exists rather than `gpsd`: see [docs/adr/0001-own-daemon-rather-than-gpsd.md](docs/adr/0001-own-daemon-rather-than-gpsd.md).
+
 **There is no systemd unit.** There used to be one, disabled, alongside the
 holder/watchdog refcount — two lifetime mechanisms with nothing saying which
 won. They disagree: the unit holds the GPSDO whether or not anything needs it,

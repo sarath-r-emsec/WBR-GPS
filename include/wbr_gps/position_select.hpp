@@ -33,7 +33,10 @@ namespace wbr_gps {
 enum class PositionPick {
     None,      // nothing attached; there is no position to publish
     Primary,   // the survey receiver
-    Fallback,  // the bench GPSDO
+    Fallback,  // the LBE-1421 GPSDO -- on a drive it rides in the vehicle
+               // too, supplying the SDR's 10 MHz reference, so its position
+               // is a real one and not "the building's". See the note on
+               // Snapshot::position_source.
 };
 
 // Above this, a fix is not worth preferring over a clean one from the other
