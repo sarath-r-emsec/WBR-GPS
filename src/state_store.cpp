@@ -15,8 +15,16 @@ namespace {
 // twice or checked a field the guard omitted.
 //
 // Everything belonging to the position payload now appears here exactly once,
-// and both the comparison and the copy are generated from it. A new Snapshot
-// field cannot reach one and miss the other.
+// and both the comparison and the copy are generated from it, so the two can
+// no longer DRIFT APART -- which is what kept happening.
+//
+// It does not enforce completeness, and an earlier wording claimed it did:
+// "a new Snapshot field cannot reach one and miss the other". A field added to
+// Snapshot and not to this list is missed by BOTH -- never adopted, and a
+// change in it never bumps seq. One list to forget instead of four is the
+// improvement; it is not a guarantee. test_state_store.cpp walks every member
+// of this list and names the one that failed, so the list is checked against
+// itself. Nothing checks it against Snapshot.
 //
 // position_source is deliberately NOT in this list. It is the label, not the
 // payload, and both callers handle it beside the copy -- "the same

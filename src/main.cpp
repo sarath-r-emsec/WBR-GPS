@@ -416,10 +416,14 @@ int main(int argc, char** argv)
     // failure: the monotonic time at which to try registering it again.
     int64_t  listener_resume_ms = 0;
     // T8-B. Exiting 0 after a fatal loop error would report success to
-    // systemd, which is wrong on its own terms even though the Task 11 unit
-    // uses Restart=always and would bring us back regardless. It also
-    // silently breaks any later switch to Restart=on-failure, and misleads
-    // whoever reads `systemctl status`.
+    // whoever started us, which is wrong on its own terms. The original
+    // reasoning here cited "the Task 11 unit uses Restart=always and would
+    // bring us back regardless"; that unit no longer exists, and supervision
+    // is now the watchdog in tools/gpsd-session.sh, which restarts a daemon
+    // that dies while a holder still needs it. The conclusion is unchanged
+    // and the code was always right -- a non-zero status is what tells a
+    // supervisor, any supervisor, that this was a failure and not a clean
+    // shutdown.
     int      exit_status       = 0;
     // A plain local. As a function-static it would outlive main's own state
     // and quietly survive into any second call or test harness that reran

@@ -41,12 +41,39 @@ size_t find_value(const std::string& js, const char* key)
 // are always present and always plausible, which makes trustworthiness
 // opt-in metadata and the dangerous read the convenient one. They stay for
 // compatibility; this is what new consumers should use.
-static int format_position(char* out, size_t cap, bool present,
+// `with_quality` decides whether the object carries hdop, satellites and
+// quality beside the coordinates.
+//
+// "fix" gets them: has_fix is only ever set by a GGA that supplied the
+// coordinates AND the metadata in the same sentence, so they describe each
+// other.
+//
+// "last_known" does NOT, and that is the correction. The coordinates there are
+// retained from an earlier sentence while hdop, satellites and quality keep
+// being overwritten by every GGA since -- including the no-fix ones that
+// caused the retention. So a position lost a minute ago was reported beside
+// "satellites":0, "hdop":99.99, "quality":0, read naturally as the quality OF
+// THAT POSITION. It is the quality of the measurement that failed. Staleness
+// clearing has_fix without any new sentence produces the opposite mismatch:
+// coordinates from a minute ago beside a quality that was current when they
+// were taken but is no longer asserted at all.
+//
+// Carrying them correctly would mean snapshotting them with lat/lon, which is
+// a Snapshot change the C++ consumers compile against. Omitting them says
+// less and nothing false: last_known is where we were and how long ago.
+static int format_position(char* out, size_t cap, bool present, bool with_quality,
                            const Snapshot& s, int64_t age_ms,
                            double lat, double lon, double alt_m,
                            double speed_kph, double hdop)
 {
     if (!present) return std::snprintf(out, cap, "null");
+    if (!with_quality) {
+        return std::snprintf(out, cap,
+            "{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.2f,\"speed_kph\":%.3f,"
+            "\"age_ms\":%lld,\"source\":\"%s\"}",
+            lat, lon, alt_m, speed_kph,
+            (long long)age_ms, escape(s.position_source).c_str());
+    }
     return std::snprintf(out, cap,
         "{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.2f,\"speed_kph\":%.3f,"
         "\"hdop\":%.2f,\"satellites\":%d,\"quality\":%d,"
@@ -79,9 +106,9 @@ std::string snapshot_to_json(const Snapshot& s, int64_t now_mono_ms)
     // its real age -- the retention contract, in a field you have to ask for
     // by name rather than one you trip over.
     char fix_obj[384], last_obj[384];
-    const int fn = format_position(fix_obj, sizeof fix_obj, s.has_fix,
+    const int fn = format_position(fix_obj, sizeof fix_obj, s.has_fix, true,
                                    s, age, lat, lon, alt_m, speed_kph, hdop);
-    const int ln = format_position(last_obj, sizeof last_obj, ever_fixed,
+    const int ln = format_position(last_obj, sizeof last_obj, ever_fixed, false,
                                    s, age, lat, lon, alt_m, speed_kph, hdop);
     if (fn < 0 || fn >= (int)sizeof fix_obj || ln < 0 || ln >= (int)sizeof last_obj) {
         return "{\"class\":\"ERROR\",\"msg\":\"encode failed\"}";

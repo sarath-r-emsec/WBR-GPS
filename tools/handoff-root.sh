@@ -60,24 +60,23 @@ cat <<EOF
        - run install.sh's own automated smoke checks
      If this fails, the script stops here -- nothing below runs.
 
-  2. Run and ASSERT every verification step install.sh's final output
-     tells a human to run by hand, plus two destructive proofs:
+  2. Run and ASSERT the root-level verification steps:
        2.1  the /dev/gpsdo symlink exists and resolves to a real device
        2.2  ModemManager ignores it (ID_MM_DEVICE_IGNORE=1)
-       2.3  exactly one opener of the device, and it is wbr-gpsd
-       2.4  socket mode/ownership is exactly srw-rw---- root dialout
-       2.5  the daemon answers a request (HELLO, then a FIX)
-       2.6  crash-restart supervision + G1 re-established: kill -9 the
-            daemon's MainPID, confirm systemd restarts it under a new pid
-            with NRestarts incremented, and confirm it re-acquires sole
-            ownership of the device. This is NOT a proof of G5 (a common
-            mislabelling this script used to carry) -- it proves the daemon
-            survives a hard crash and G1 holds again afterward.
-       2.7  the actual proof of G5 (spec scenario S12): cleanly STOP the
-            daemon, confirm the device shows ZERO openers and a client
-            gets no reply, then START it again and confirm recovery.
-     Both 2.6 and 2.7 are DESTRUCTIVE BY DESIGN against a live production
-     daemon and its connected clients.
+
+     NOTHING HERE IS DESTRUCTIVE ANY MORE. This script used to kill -9 a
+     live daemon and stop/start its service to prove crash-restart
+     supervision and device release. Those steps drove a root systemd
+     service through systemctl, and there is no unit now -- the daemon runs
+     as the operator and its lifetime is refcounted by whoever needs it. One
+     of them had already stopped working outright: `systemctl show -p
+     MainPID` returns "0" with no unit, and the guard against running
+     `kill -9 0` made the script exit 1 there.
+
+     Those guarantees moved into tests that run as the operator, on every
+     build, without touching a production daemon. Step 3 below says which.
+
+  3. Tell you what to run as yourself, NOT as root, to verify the daemon.
 
  install.sh prints its own warning about the visible behaviour change
  (EBUSY for any unmigrated direct opener) when step 1 runs below -- read it.
@@ -118,118 +117,59 @@ else
 fi
 
 echo
-echo "=== step 2.3: exactly one opener, and it is wbr-gpsd ==="
-DEV="$(readlink -f "$DEV_SYMLINK" 2>/dev/null)"
-lsof "$DEV" 2>&1 || true
-LSOF_PARSED="$(lsof -F pc "$DEV" 2>/dev/null || true)"
-N_OPENERS="$(grep -c '^p' <<<"$LSOF_PARSED" || true)"
-OWNER="$(grep '^c' <<<"$LSOF_PARSED" | head -1 | cut -c2-)"
-if [[ "$N_OPENERS" -eq 1 && "$OWNER" == "wbr-gpsd" ]]; then
-    pass "exactly one opener, and it is wbr-gpsd"
-else
-    fail "expected exactly one opener named wbr-gpsd; found $N_OPENERS opener(s), first named '${OWNER:-none}'"
-fi
+# ------------------------------------------------------------------------
+# WHAT USED TO BE HERE, AND WHY IT IS NOT.
+#
+# Steps 2.3 to 2.7 verified a RUNNING daemon: single ownership of the tty,
+# socket mode and ownership, HELLO/FIX, crash-restart supervision, and clean
+# stop/start releasing the device. They were written against a root systemd
+# service and every one of them drove it with systemctl.
+#
+# There is no unit any more. The daemon is started by whichever launcher needs
+# it, runs as the OPERATOR rather than root, and is released when the last
+# holder goes -- see tools/gpsd-session.sh. Those steps did not merely need
+# their commands updated:
+#
+#   - `systemctl show -p MainPID --value wbr-gpsd` returns "0" with no unit,
+#     and step 2.6 guarded against exactly that before running kill -9,
+#     so the script HARD-EXITED 1 there. It was broken, not just stale.
+#   - step 2.4 asserted "srw-rw---- root dialout". The socket is owned by the
+#     operator now, so it failed.
+#   - starting a daemon AS ROOT from this script to re-create those conditions
+#     would verify a deployment that no longer exists, and would leave a
+#     root-owned socket the real launchers cannot reproduce.
+#
+# The guarantees themselves are not untested -- they moved to tests that run
+# as the operator, where they belong, and that run on every build:
+#
+#   ctest --test-dir build -R watchdog_restarts
+#       a daemon killed with -9 is restarted while a holder still needs it
+#   ctest --test-dir build -R watchdog_releases_on_sigkill
+#       a LAUNCHER killed with -9 releases the daemon and the device
+#   ctest --test-dir build -R two_receivers
+#       selection, handover and attribution across both receivers
+#   ctest --test-dir build
+#       everything, including TIOCEXCL single-ownership at the source level
+#
+# This script keeps the part that genuinely needs root and cannot move: the
+# install, the udev symlink, and ModemManager suppression, all verified above.
+# ------------------------------------------------------------------------
 
 echo
-echo "=== step 2.4: socket exists with the right ownership (expect srw-rw---- root dialout) ==="
-ls -l "$SOCK" 2>&1 || true
-if SOCK_STAT="$(stat -c '%A %U %G' "$SOCK" 2>/dev/null)"; then
-    if [[ "$SOCK_STAT" == "srw-rw---- root dialout" ]]; then
-        pass "socket mode/ownership is srw-rw---- root dialout"
-    else
-        fail "expected 'srw-rw---- root dialout', got '$SOCK_STAT'"
-    fi
-else
-    fail "$SOCK does not exist"
-fi
+echo "=== step 3: the daemon-level guarantees, as the operator (NOT root) ==="
+cat <<'NEXT'
+Root-requiring work is done. Verify the daemon itself as your normal user --
+NOT with sudo, because the daemon runs as whoever launches it and a root
+daemon would leave a socket the real launchers cannot reproduce:
 
-echo
-echo "=== step 2.5: the daemon answers (HELLO, then a FIX) ==="
-GPSQ_OUT="$("$HERE/tools/gpsq" "$SOCK" '{"op":"get"}' 2 2>&1)"
-echo "$GPSQ_OUT"
-if [[ "$GPSQ_OUT" == *'"class":"HELLO"'* && "$GPSQ_OUT" == *'"class":"FIX"'* ]]; then
-    pass "daemon replied with HELLO then FIX"
-else
-    fail "expected a HELLO line and a FIX line from the daemon, did not see both"
-fi
+    cd <this repo> && cmake --build build && ctest --test-dir build
 
-echo
-echo "=== step 2.6: crash-restart supervision + G1 re-established (NOT G5 -- see 2.7) ==="
-echo "WILL kill -9 the daemon; systemd must bring it back."
-BEFORE_PID="$(systemctl show -p MainPID --value wbr-gpsd)"
-BEFORE_RESTARTS="$(systemctl show -p NRestarts --value wbr-gpsd)"
-# MainPID is "0" when the unit is not active. kill -9 0 sends SIGKILL to
-# THIS SHELL'S ENTIRE PROCESS GROUP -- refusing to proceed without a
-# genuine positive pid is not optional caution, it is the difference
-# between killing the daemon and killing the operator's own session.
-if [[ ! "$BEFORE_PID" =~ ^[1-9][0-9]*$ ]]; then
-    fail "no live MainPID for wbr-gpsd ('$BEFORE_PID') -- refusing to run kill -9 with it"
-    echo "This should not happen right after a successful install.sh (which" >&2
-    echo "already waits for the unit to become active). Stopping here rather" >&2
-    echo "than risk 'kill -9 0' -- investigate with: systemctl status wbr-gpsd" >&2
-    exit 1
-fi
-echo "killing MainPID $BEFORE_PID ..."
-kill -9 "$BEFORE_PID"
-sleep 4
-if systemctl is-active --quiet wbr-gpsd; then
-    AFTER_PID="$(systemctl show -p MainPID --value wbr-gpsd)"
-    AFTER_RESTARTS="$(systemctl show -p NRestarts --value wbr-gpsd)"
-    if [[ "$AFTER_PID" =~ ^[1-9][0-9]*$ && "$AFTER_PID" != "$BEFORE_PID" && "$AFTER_RESTARTS" -gt "$BEFORE_RESTARTS" ]]; then
-        pass "systemd restarted wbr-gpsd: pid $BEFORE_PID -> $AFTER_PID, NRestarts $BEFORE_RESTARTS -> $AFTER_RESTARTS"
-    else
-        fail "wbr-gpsd is active but the restart evidence looks wrong: pid $BEFORE_PID -> $AFTER_PID, NRestarts $BEFORE_RESTARTS -> $AFTER_RESTARTS"
-    fi
-    DEV="$(readlink -f "$DEV_SYMLINK" 2>/dev/null)"
-    lsof "$DEV" 2>&1 || true
-    LSOF_PARSED="$(lsof -F pc "$DEV" 2>/dev/null || true)"
-    N_OPENERS="$(grep -c '^p' <<<"$LSOF_PARSED" || true)"
-    OWNER="$(grep '^c' <<<"$LSOF_PARSED" | head -1 | cut -c2-)"
-    if [[ "$N_OPENERS" -eq 1 && "$OWNER" == "wbr-gpsd" ]]; then
-        pass "G1 re-established: single owner (wbr-gpsd) after the crash+restart"
-    else
-        fail "G1 NOT re-established after crash+restart: $N_OPENERS opener(s), first named '${OWNER:-none}'"
-    fi
-else
-    fail "wbr-gpsd did not come back within 4s of being killed -- check: journalctl -u wbr-gpsd -n 50"
-fi
+That covers single ownership, the socket, crash-restart supervision, holder
+release on -9, and the two-receiver selection path. Steps 2.3-2.7 of this
+script used to do a subset of it against a root systemd service that no
+longer exists.
+NEXT
 
-echo
-echo "=== step 2.7: G5 proof (spec S12) -- cleanly STOP the daemon, confirm ZERO openers and a client reporting unavailable, then START it again ==="
-systemctl stop wbr-gpsd
-sleep 1
-DEV="$(readlink -f "$DEV_SYMLINK" 2>/dev/null)"
-lsof "$DEV" 2>&1 || true
-LSOF_PARSED="$(lsof -F pc "$DEV" 2>/dev/null || true)"
-S12_OPENERS="$(grep -c '^p' <<<"$LSOF_PARSED" || true)"
-if [[ "$S12_OPENERS" -eq 0 ]]; then
-    pass "zero openers of the device while the daemon is stopped"
-else
-    fail "expected zero openers while stopped, found $S12_OPENERS"
-fi
-S12_REPLY="$("$HERE/tools/gpsq" "$SOCK" '{"op":"get"}' 2 2>&1 || true)"
-echo "$S12_REPLY"
-if [[ "$S12_REPLY" != *'"class":'* ]]; then
-    pass "a client gets no reply from the stopped daemon (reports unavailable)"
-else
-    fail "expected no reply from a stopped daemon, but got one"
-fi
-echo "restarting wbr-gpsd..."
-systemctl start wbr-gpsd
-S12_UP=0
-for _ in $(seq 1 10); do
-    systemctl is-active --quiet wbr-gpsd && { S12_UP=1; break; }
-    sleep 1
-done
-if [[ "$S12_UP" -eq 1 ]]; then
-    pass "wbr-gpsd active again after the clean stop/start"
-    DEV="$(readlink -f "$DEV_SYMLINK" 2>/dev/null)"
-    lsof "$DEV" 2>&1 || true
-else
-    fail "wbr-gpsd did not come back after 'systemctl start' -- check: journalctl -u wbr-gpsd -n 50"
-fi
-
-echo
 echo "=== result ==="
 if [[ "$FAILED" -eq 0 ]]; then
     cat <<EOF

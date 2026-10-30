@@ -220,12 +220,14 @@ cat <<'EOF'
   # 7. Stop the launcher. Within ~2s the daemon exits and step 3 succeeds
   #    again -- proving the GPSDO is released for anything else to use.
 
-Reminder: the daemon is NOT a service here. If you want the always-on model
-instead -- a headless box where everything reads GPS from the daemon -- the
-unit is installed and one command away:
+Reminder: the daemon is NOT a service, and there is no unit to enable. This
+script DELETES /etc/systemd/system/wbr-gpsd.service if a previous install left
+one. An earlier version of this very reminder told you to run
+`systemctl enable --now wbr-gpsd` -- ninety lines after deleting the file that
+would have made it work.
 
-  sudo systemctl enable --now wbr-gpsd
-
-Do that only once every consumer on the machine is migrated; an idle daemon
-holding the port starves anything that still opens the device directly.
+The daemon is started by whichever launcher needs it and released when the last
+one goes. An always-on deployment is a different decision: it starves anything
+that still opens the device directly, and it should be made deliberately rather
+than by enabling a unit left lying on disk.
 EOF

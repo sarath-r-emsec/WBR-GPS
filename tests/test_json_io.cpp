@@ -384,6 +384,60 @@ static void test_oversized_source_fails_in_the_nested_encoder()
     ASSERT_STREQ(cls, "ERROR");
 }
 
+
+// last_known MUST NOT CARRY METADATA IT CANNOT VOUCH FOR.
+//
+// The coordinates there are retained from an earlier sentence, while hdop,
+// satellites and quality keep being overwritten by every GGA since --
+// including the no-fix ones that caused the retention. So a position lost a
+// minute ago was reported beside "satellites":0, "hdop":99.99, "quality":0,
+// which reads naturally as the quality OF THAT POSITION and is in fact the
+// quality of the measurement that failed.
+static void test_last_known_omits_metadata_it_cannot_vouch_for()
+{
+    wbr_gps::Snapshot a;
+    a.has_fix     = false;              // went blind...
+    a.lat         = 13.0028333;         // ...position retained from before
+    a.lon         = 77.6798333;
+    a.fix_mono_ms = 1000;
+    a.fix_quality = 0;                  // these describe the FAILED sentence
+    a.satellites  = 0;
+    a.hdop        = 99.99;
+    a.position_source = wbr_gps::kPositionSourceUBlox;
+
+    const std::string js = wbr_gps::snapshot_to_json(a, 61000);
+    const size_t lk = js.find("\"last_known\":{");
+    ASSERT_TRUE(lk != std::string::npos);
+    const std::string obj = js.substr(lk);
+    ASSERT_TRUE(obj.find("\"lat\":13.0028333") != std::string::npos);
+    ASSERT_TRUE(obj.find("\"age_ms\":60000")   != std::string::npos);
+    ASSERT_TRUE(obj.find("\"source\":\"u-blox\"") != std::string::npos);
+    // The three that would be lies about this position.
+    ASSERT_TRUE(obj.find("\"hdop\"")       == std::string::npos);
+    ASSERT_TRUE(obj.find("\"satellites\"") == std::string::npos);
+    ASSERT_TRUE(obj.find("\"quality\"")    == std::string::npos);
+}
+
+// ...but "fix" keeps them, because has_fix is only ever set by a GGA that
+// supplied the coordinates AND the metadata in the same sentence.
+static void test_fix_keeps_the_metadata_that_describes_it()
+{
+    wbr_gps::Snapshot a;
+    a.has_fix     = true;
+    a.lat         = 13.0; a.lon = 77.0;
+    a.fix_mono_ms = 1000;
+    a.fix_quality = 1;
+    a.satellites  = 9;
+    a.hdop        = 0.8;
+    a.position_source = wbr_gps::kPositionSourceUBlox;
+
+    const std::string js = wbr_gps::snapshot_to_json(a, 1000);
+    const std::string obj = js.substr(js.find("\"fix\":{"));
+    ASSERT_TRUE(obj.find("\"hdop\":0.80")    != std::string::npos);
+    ASSERT_TRUE(obj.find("\"satellites\":9") != std::string::npos);
+    ASSERT_TRUE(obj.find("\"quality\":1")    != std::string::npos);
+}
+
 static void run_tests()
 {
     test_position_source_round_trips();
@@ -404,6 +458,8 @@ static void run_tests()
     test_ext_ref_present_mirrors_device_present();
     test_fix_mono_ms_round_trips();
     test_oversized_source_fails_in_the_nested_encoder();
+    test_last_known_omits_metadata_it_cannot_vouch_for();
+    test_fix_keeps_the_metadata_that_describes_it();
     test_precision_non_round_values();
     test_non_finite_position();
 }
