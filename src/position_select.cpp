@@ -25,9 +25,13 @@ PositionPick select_position(const SelectInputs& in)
         // Hold off switching back until the primary has settled -- but only
         // while the fallback is actually supplying a fix. If it is not, there
         // is nothing to wait on and nothing to lose by taking the primary now.
+        //
+        // The dwell is measured on USABILITY, not on holding a fix: an HDOP
+        // that swings wider than the hysteresis band never drops the fix, so a
+        // fix-keyed clock never engages on the transition that actually flaps.
         const bool settling = in.previous == PositionPick::Fallback &&
                               in.fallback_has_fix &&
-                              in.primary_fix_held_ms < kHandoverDwellMs;
+                              in.primary_usable_held_ms < kHandoverDwellMs;
         return settling ? PositionPick::Fallback : PositionPick::Primary;
     }
 
@@ -36,11 +40,29 @@ PositionPick select_position(const SelectInputs& in)
     // A poor fix still beats no fix at all: we only declined to PREFER it.
     if (in.primary_has_fix) return PositionPick::Primary;
 
-    // No fix anywhere. Still name an attached receiver rather than reporting
-    // nothing: "the survey receiver is here and has no fix" and "there is no
-    // survey receiver" are different facts, and a consumer deciding whether to
-    // wait or to give up needs to tell them apart. has_fix is false either
-    // way, so nothing is being claimed about position.
+    // NO FIX ANYWHERE -- AND THAT IS TWO DIFFERENT STATES.
+    //
+    // Still name an attached receiver rather than reporting nothing: "the
+    // survey receiver is here and has no fix" and "there is no survey
+    // receiver" are different facts, and a consumer deciding whether to wait
+    // or to give up needs to tell them apart. has_fix is false either way, so
+    // nothing is being claimed about position.
+    //
+    // But the label is not free, because publish() moves the position WITH it:
+    // adopt_position copies the named receiver's store wholesale. Naming a
+    // receiver that has never fixed therefore publishes its all-zero store and
+    // destroys the other one's retained position -- 0,0 in the flat
+    // compatibility fields that WBR-GSM reads, fix_age_ms -1 claiming no fix
+    // was ever held, last_known null. That broke three contracts at once, and
+    // it flapped: each time the fallback regained and re-lost its fix, the
+    // label and the coordinates alternated.
+    //
+    // So prefer a receiver that actually HAS something to retain, keeping the
+    // primary-first preference between two equal candidates. Only when neither
+    // holds a position does bare attachment decide, and then both stores are
+    // empty so there is nothing to lose.
+    if (in.primary_open  && in.primary_has_retained_position)  return PositionPick::Primary;
+    if (in.fallback_open && in.fallback_has_retained_position) return PositionPick::Fallback;
     if (in.primary_open)  return PositionPick::Primary;
     if (in.fallback_open) return PositionPick::Fallback;
 

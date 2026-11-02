@@ -22,6 +22,7 @@
 // daemon makes ABOUT two receivers.
 
 #include "wbr_gps/client.hpp"
+#include "wbr_gps/position_select.hpp"
 #include "wbr_gps/gps_types.hpp"
 #include "pty_harness.h"
 #include "test_util.h"
@@ -73,6 +74,12 @@ static const char* kLbeLat   = "1230.0000";    // 12.5000000 N
 static const char* kLbeLon   = "07730.0000";
 static const double kUbloxLatDeg = 13.0 + 0.1700 / 60.0;
 static const double kLbeLatDeg   = 12.5;
+
+// Sized from the dwell, not guessed. Two of the transitions below must wait
+// out kHandoverDwellMs (5000 ms), and the old 8000 ms budget left a 1.6x
+// margin -- so a stall long enough to miss 15 consecutive 100 ms emits
+// restarts the whole dwell (primary_usable_since_ms resets) and blows it.
+static constexpr int kWaitBudgetMs = 4 * static_cast<int>(wbr_gps::kHandoverDwellMs);
 
 static bool near_deg(double a, double b) { return std::fabs(a - b) < 1e-4; }
 
@@ -190,7 +197,7 @@ static void test_two_receivers_select_attribute_and_fall_back()
         lbe.emit(gga(kLbeLat, kLbeLon));
         const wbr_gps::Snapshot s = c.snapshot();
         return s.has_fix && s.position_source == wbr_gps::kPositionSourceLeoBodnar;
-    }, 8000, 100);
+    }, kWaitBudgetMs, 100);
     ASSERT_TRUE(lbe_served);
     {
         const wbr_gps::Snapshot s = c.snapshot();
@@ -210,7 +217,7 @@ static void test_two_receivers_select_attribute_and_fall_back()
         lbe.emit(gga(kLbeLat, kLbeLon));
         const wbr_gps::Snapshot s = c.snapshot();
         return s.has_fix && s.position_source == wbr_gps::kPositionSourceUBlox;
-    }, 8000, 100);
+    }, kWaitBudgetMs, 100);
     ASSERT_TRUE(ublox_took_over);
     {
         const wbr_gps::Snapshot s = c.snapshot();
@@ -231,7 +238,7 @@ static void test_two_receivers_select_attribute_and_fall_back()
         lbe.emit(gga(kLbeLat, kLbeLon));          // only the GPSDO now
         const wbr_gps::Snapshot s = c.snapshot();
         return s.has_fix && s.position_source == wbr_gps::kPositionSourceLeoBodnar;
-    }, 8000, 100);
+    }, kWaitBudgetMs, 100);
     ASSERT_TRUE(fell_back);
     {
         const wbr_gps::Snapshot s = c.snapshot();
@@ -245,7 +252,7 @@ static void test_two_receivers_select_attribute_and_fall_back()
         lbe.emit(gga(kLbeLat, kLbeLon));
         const wbr_gps::Snapshot s = c.snapshot();
         return s.has_fix && s.position_source == wbr_gps::kPositionSourceUBlox;
-    }, 8000, 100);
+    }, kWaitBudgetMs, 100);
     ASSERT_TRUE(ublox_regained);
     assert_label_matches_coordinates(c.snapshot());
 
@@ -279,7 +286,7 @@ static void test_hangup_does_not_leave_a_live_fix_behind()
         ublox.emit(gga(kUbloxLat, kUbloxLon));
         const wbr_gps::Snapshot s = c.snapshot();
         return s.has_fix && s.position_source == wbr_gps::kPositionSourceUBlox;
-    }, 8000, 100);
+    }, kWaitBudgetMs, 100);
     ASSERT_TRUE(serving);
 
     // Yank it. Not "stop emitting" -- the port itself goes away, as on unplug.
@@ -304,18 +311,102 @@ static void test_hangup_does_not_leave_a_live_fix_behind()
     }, 1200, 25);
     ASSERT_TRUE(fix_dropped);
 
-    // NOT assert_label_matches_coordinates here: it returns early when
-    // has_fix is false, which the assertion above just established, so the
-    // call did nothing at all. Check the thing that is actually claimable
-    // after a hangup -- whatever position survives is still attributed to the
-    // receiver that measured it, never relabelled onto the other one.
+    // DECIDED, NOT GUARDED.
+    //
+    // The previous version wrapped its two assertions in
+    // `if (!s.position_source.empty() && s.fix_mono_ms != 0)`. close_receiver()
+    // resets the receiver's store, so fix_mono_ms is ALWAYS 0 here and the
+    // branch could never be taken -- the same shape as the blanked-LAUNCHER
+    // bug caught earlier in the shell tests. Worse, instrumenting the guard
+    // showed the published label at this point is lbe-1421, so had the branch
+    // ever been taken the u-blox assertion inside it would have FAILED. An
+    // assertion that never runs, and could only fail if it did, is worse than
+    // no assertion: it reads as coverage.
+    //
+    // So pick the contract and state it. Closing a receiver DISCARDS its
+    // position -- that is what close_receiver documents and why
+    // select_position can trust has_fix -- therefore nothing is retained from
+    // the hung-up receiver and nothing of its can be misattributed.
     {
         const wbr_gps::Snapshot s = c.snapshot();
-        if (!s.position_source.empty() && s.fix_mono_ms != 0) {
-            ASSERT_TRUE(s.position_source == wbr_gps::kPositionSourceUBlox);
-            ASSERT_TRUE(near_deg(s.lat, kUbloxLatDeg));
-        }
+        ASSERT_FALSE(s.has_fix);
+        ASSERT_TRUE(s.fix_mono_ms == 0);
+        ASSERT_FALSE(near_deg(s.lat, kUbloxLatDeg));
     }
+
+    d.stop();
+}
+
+// A BLIND-BUT-ATTACHED PRIMARY MUST NOT ERASE THE FALLBACK'S RETAINED POSITION.
+//
+// This is the bench setup, not a corner case: the survey receiver is indoors
+// and has never fixed, the GPSDO holds lock, and then the GPSDO stops
+// emitting. The old rule named an *open* receiver in the no-fix-anywhere
+// branch, primary first, and publish() moves the position with the label --
+// so the u-blox's all-zero store was copied over the GPSDO's retained
+// position. Measured before the fix:
+//
+//   while fixed          has_fix=1 lat=12.5000000 fix_age_ms=0   source=lbe-1421
+//   after it went blind  has_fix=0 lat=0.0000000  fix_age_ms=-1  source=u-blox
+//
+// Three contracts broken at once: retention, "never emit 0,0" in the flat
+// fields WBR-GSM reads, and fix_age_ms=-1 meaning "never had a fix".
+//
+// It is pinned HERE rather than in a unit test because the two ends were
+// already pinned and the join was not: test_nmea_parser pins that the parser
+// retains lat on a no-fix GGA, test_json_io pins that json_io serialises a
+// retained Snapshot correctly, and nothing checked that the daemon ever
+// produces one. Review caught this regression; mutation testing confirmed a
+// narrow version -- zeroing only the payload, leaving has_fix correct -- left
+// all 21 tests green.
+static void test_blind_primary_does_not_erase_the_fallback_position()
+{
+    PtyPair ublox, lbe;
+    ASSERT_TRUE(ublox.open_pair());
+    ASSERT_TRUE(lbe.open_pair());
+
+    ByIdDir by_id;
+    ASSERT_TRUE(by_id.make(ublox, lbe));
+
+    Daemon d;
+    ASSERT_TRUE(d.start(by_id.dir, "1500"));
+    wbr_gps::Client c;
+    ASSERT_TRUE(c.start(d.sock));
+
+    // Only the GPSDO ever emits. The u-blox pty stays open and silent, which
+    // is what makes it "attached and blind" rather than absent.
+    const bool serving = wait_until([&] {
+        lbe.emit(gga(kLbeLat, kLbeLon));
+        const wbr_gps::Snapshot s = c.snapshot();
+        return s.has_fix && s.position_source == wbr_gps::kPositionSourceLeoBodnar;
+    }, kWaitBudgetMs, 100);
+    ASSERT_TRUE(serving);
+
+    // Stop feeding it. staleness (1500 ms) will clear has_fix on both.
+    const bool went_blind = wait_until([&] {
+        return !c.snapshot().has_fix;
+    }, kWaitBudgetMs, 100);
+    ASSERT_TRUE(went_blind);
+
+    // Give the tick a few rounds to settle on its final pick.
+    wait_until([&] { return false; }, 600, 100);
+
+    const wbr_gps::Snapshot s = c.snapshot();
+
+    // The position the GPSDO measured is still there, still attributed to it.
+    ASSERT_FALSE(s.has_fix);
+    ASSERT_TRUE(s.position_source == wbr_gps::kPositionSourceLeoBodnar);
+    ASSERT_TRUE(near_deg(s.lat, kLbeLatDeg));
+    ASSERT_FALSE(s.lat == 0.0 && s.lon == 0.0);
+
+    // And it is reported as OLD, not as never-held. fix_mono_ms != 0 is what
+    // makes json_io emit a last_known object instead of null.
+    ASSERT_TRUE(s.fix_mono_ms != 0);
+
+    // The metadata must not still claim a live fix (the staleness path used to
+    // leave these set).
+    ASSERT_EQ(s.fix_quality, 0);
+    ASSERT_EQ(s.satellites, 0);
 
     d.stop();
 }
@@ -324,6 +415,7 @@ static void run_tests()
 {
     test_two_receivers_select_attribute_and_fall_back();
     test_hangup_does_not_leave_a_live_fix_behind();
+    test_blind_primary_does_not_erase_the_fallback_position();
 }
 
 TEST_MAIN

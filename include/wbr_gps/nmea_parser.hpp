@@ -17,6 +17,20 @@ enum class ParseResult {
 // XOR of every byte between '$' and '*' must equal the two hex digits after
 // '*'. A line with no '*' fails: an unchecksummed sentence is exactly what a
 // torn read looks like, so we refuse to trust it.
+// FIELD CEILINGS. In the header so tests can pin them BY VALUE: when they were
+// file-static and the only probe was 1e300, setting all three to 1e9 left the
+// suite green -- the same escape that let kMaxUsableHdop pass at 1e9.
+//
+// Generous but finite. Altitude: GNSS receivers stop well below 100 km (the
+// COCOM limit is 18 km; balloons reach 40). Speed: 10000 kph is far above the
+// 1000-knot COCOM limit. HDOP: NMEA convention caps the field at 99.99.
+// Satellites: GGA reserves two digits and real constellations top out near 60
+// visible across all systems.
+inline constexpr double kMaxAltM       = 100000.0;
+inline constexpr double kMaxSpeedKph   = 10000.0;
+inline constexpr double kMaxHdop       = 1000.0;
+inline constexpr int    kMaxSatellites = 64;
+
 bool nmea_checksum_ok(const std::string& line);
 
 // Decode DDMM.MMMM / DDDMM.MMMM plus a hemisphere character into signed

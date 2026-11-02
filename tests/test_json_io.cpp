@@ -438,6 +438,30 @@ static void test_fix_keeps_the_metadata_that_describes_it()
     ASSERT_TRUE(obj.find("\"quality\":1")    != std::string::npos);
 }
 
+// EVERY NMEA LINE CARRIES ITS SOURCE, and nothing asserted it.
+//
+// main.cpp states the purpose -- "every line now carries its source as well,
+// so even the rare switch on a replug is recoverable rather than silent" --
+// but every nmea_to_json and broadcast_nmea call in the entire suite passed
+// "", so mutating the function to always emit "source":"" left all tests
+// green. A consumer stitching raw NMEA to a receiver has nothing else to go on.
+static void test_nmea_line_carries_its_source()
+{
+    const std::string js = wbr_gps::nmea_to_json("$GPGGA,123519.00,,,,,0,00,,,M,,M,,*55",
+                                                 1788340141598, 0, "u-blox");
+    ASSERT_TRUE(js.find("\"source\":\"u-blox\"") != std::string::npos);
+
+    // The other receiver, so the test cannot pass on a hardcoded label.
+    const std::string js2 = wbr_gps::nmea_to_json("$GPGGA,123519.00,,,,,0,00,,,M,,M,,*55",
+                                                  1788340141598, 0, "lbe-1421");
+    ASSERT_TRUE(js2.find("\"source\":\"lbe-1421\"") != std::string::npos);
+
+    // And an unknown source is still well-formed JSON, not a dangling field.
+    const std::string js3 = wbr_gps::nmea_to_json("$GPGGA,1,,,,,0,00,,,M,,M,,*55",
+                                                  1788340141598, 0, "");
+    ASSERT_TRUE(js3.find("\"class\":\"NMEA\"") != std::string::npos);
+}
+
 static void run_tests()
 {
     test_position_source_round_trips();
@@ -462,6 +486,7 @@ static void run_tests()
     test_fix_keeps_the_metadata_that_describes_it();
     test_precision_non_round_values();
     test_non_finite_position();
+    test_nmea_line_carries_its_source();
 }
 
 TEST_MAIN

@@ -89,10 +89,35 @@ static bool nmea_small_uint(const std::string& s, int& out)
 // already did, rather than rejecting the whole sentence: a wild altitude says
 // nothing about whether the coordinates are good, and those are validated
 // separately and strictly.
-static double nmea_bounded(double v, double lo, double hi)
+// on_invalid IS A PARAMETER BECAUSE THE SAFE ANSWER DIFFERS PER FIELD.
+//
+// This used to return 0.0 for everything, and for hdop that was the bug the
+// comment below set out to prevent rather than a fix for it. position_select
+// reads `hdop <= 0.0` as "the receiver reported no HDOP" and skips the
+// usability threshold entirely, so collapsing -1, 1234.5 and 1e300 to 0.0
+// handed every one of them a free pass. Review measured the result: a GGA with
+// one satellite and HDOP 1234.5 beat an 11-satellite fix with HDOP 0.8, won the
+// handover, and was published as `hdop: 0.00` -- which reads as perfect
+// geometry. The behaviour was also non-monotonic: 999.0 was correctly rejected
+// while 1234.5 was accepted, so the worse the reported geometry the likelier it
+// was to win.
+//
+// Garbage must therefore read as TERRIBLE, never as UNREPORTED. Callers pass
+// kMaxHdop for hdop. An empty or zero field still means "not reported", which
+// is a genuinely different fact and stays 0.0: HDOP 0 is physically impossible,
+// so there is nothing to confuse it with.
+//
+// alt_m and speed_kph keep 0.0 because they have no gate to bypass -- but note
+// what that costs, since the old comment here claimed out-of-range "is treated
+// as NOT REPORTED" and for these two fields 0 is a perfectly valid value. A
+// corrupt altitude publishes 0.00 m (sea level) and a corrupt speed 0.000 kph
+// (stopped), both beside has_fix:true, with nothing marking them absent.
+// Fixing that properly needs a per-field "reported" flag in Snapshot, which is
+// a wire change; it is recorded here rather than claimed to be handled.
+static double nmea_bounded(double v, double lo, double hi, double on_invalid)
 {
-    if (!std::isfinite(v)) return 0.0;
-    if (v < lo || v > hi)  return 0.0;
+    if (!std::isfinite(v)) return on_invalid;
+    if (v < lo || v > hi)  return on_invalid;
     return v;
 }
 
@@ -101,10 +126,17 @@ static double nmea_bounded(double v, double lo, double hi)
 // 10000 kph is far above the 1000-knot COCOM limit. HDOP: NMEA convention
 // caps the field at 99.99, and a NEGATIVE hdop is not merely odd -- it is
 // read as "receiver reported none" by position_select, which would bypass the
-// usability threshold entirely, so the floor here is 0.
-static constexpr double kMaxAltM     = 100000.0;
-static constexpr double kMaxSpeedKph = 10000.0;
-static constexpr double kMaxHdop     = 1000.0;
+// usability threshold entirely. The floor of 0 here does NOT prevent that on
+// its own, and an earlier version of this comment implied it did: a negative
+// value is out of range, and out-of-range used to become 0.0, which IS
+// "reported none". What prevents it is nmea_bounded's on_invalid argument,
+// kMaxHdop at the call site below.
+// Satellites: GGA reserves two digits and real constellations top out near 60
+// visible across all systems. nmea_small_uint only bounds the DIGIT COUNT (4),
+// so before this a sentence claiming 9999 satellites was published verbatim
+// beside has_fix:true -- the one numeric field left outside the bounding
+// discipline the rest of this file applies. Out of range reads as 0, i.e. "not
+// reported", which is safe here because nothing gates on satellite count.
 
 bool nmea_quality_is_a_fix(int quality)
 {
@@ -179,13 +211,15 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
         // 1=time 2=lat 3=N/S 4=lon 5=E/W 6=quality 7=sats 8=hdop 9=alt
         if (f.size() < 10) return ParseResult::Rejected;
 
-        snap.time_utc    = f[1];
         int quality = 0, sats = 0;
         if (!nmea_small_uint(f[6], quality)) quality = 0;
         if (!nmea_small_uint(f[7], sats))    sats    = 0;
+        if (sats < 0 || sats > kMaxSatellites) sats = 0;
         snap.fix_quality = quality;
         snap.satellites  = sats;
-        snap.hdop = nmea_bounded(std::strtod(f[8].c_str(), nullptr), 0.0, kMaxHdop);
+        // on_invalid = kMaxHdop: unusable, never "unreported". See nmea_bounded.
+        snap.hdop = nmea_bounded(std::strtod(f[8].c_str(), nullptr), 0.0, kMaxHdop,
+                                 kMaxHdop);
 
         double lat = 0.0, lon = 0.0;
         // has_fix means "we hold a trustworthy position": set true only when
@@ -206,8 +240,18 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
             snap.has_fix     = true;
             snap.lat         = lat;
             snap.lon         = lon;
+            // TIME TRAVELS WITH THE POSITION, and it used to be assigned
+            // before any of this was validated. So a no-fix GGA advanced
+            // time_utc while lat/lon stayed retained, and a consumer logging
+            // (time_utc, lat, lon) -- the obvious survey row -- recorded the
+            // vehicle at its old position minutes later. This is the same
+            // freshness mismatch that was removed from the nested last_known
+            // object, which reports age_ms instead; the flat field had kept
+            // it. The time of a measurement that FAILED is not the time of the
+            // position still being published.
+            snap.time_utc    = f[1];
             snap.alt_m       = nmea_bounded(std::strtod(f[9].c_str(), nullptr),
-                                            -kMaxAltM, kMaxAltM);
+                                            -kMaxAltM, kMaxAltM, 0.0);
             snap.fix_mono_ms = now_mono_ms;
         } else {
             snap.has_fix = false;
@@ -238,7 +282,7 @@ ParseResult nmea_apply(const std::string& line, Snapshot& snap, int64_t now_mono
         if (f[2] == "A") {
             const double speed_knots = std::strtod(f[7].c_str(), nullptr);
             const double speed = speed_knots * 1.852;
-            snap.speed_kph = nmea_bounded(speed, 0.0, kMaxSpeedKph);
+            snap.speed_kph = nmea_bounded(speed, 0.0, kMaxSpeedKph, 0.0);
         } else {
             snap.speed_kph = 0.0;
         }

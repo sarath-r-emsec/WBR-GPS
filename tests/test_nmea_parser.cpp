@@ -1,5 +1,6 @@
 #include "wbr_gps/nmea_parser.hpp"
 #include "wbr_gps/json_io.hpp"
+#include "wbr_gps/position_select.hpp"
 #include "test_util.h"
 
 #include <cstdio>
@@ -167,8 +168,11 @@ static void test_non_finite_hdop_and_altitude()
     const std::string gga_inf_hdop = with_checksum(
         "$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1e400,921.8,M,-86.3,M,,");
     ASSERT_TRUE(wbr_gps::nmea_apply(gga_inf_hdop, s, 1000) == ParseResult::UpdatedFix);
-    // Parser must have replaced non-finite hdop with 0.0
-    ASSERT_NEAR(s.hdop, 0.0, 1e-9);
+    // A non-finite hdop must read as the WORST value, not as 0.0. Zero means
+    // "the receiver reported none", which position_select treats as usable and
+    // which therefore skips the threshold -- so mapping garbage to 0 handed it
+    // a free pass. This assertion used to demand exactly that.
+    ASSERT_TRUE(s.hdop > wbr_gps::kMaxUsableHdop);
 
     const std::string gga_inf_alt = with_checksum(
         "$GNGGA,045519.50,1300.16956,N,07740.79521,E,1,04,1.33,1e400,M,-86.3,M,,");
@@ -324,20 +328,52 @@ static void test_absurd_magnitudes_do_not_poison_the_snapshot()
     wbr_gps::Snapshot h;
     wbr_gps::nmea_apply(with_checksum(
         "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,1e300,900.0,M,,M,,"), h, 1000);
-    ASSERT_TRUE(h.hdop == 0.0);
+    ASSERT_TRUE(h.hdop > wbr_gps::kMaxUsableHdop);
     ASSERT_TRUE(wbr_gps::snapshot_to_json(h, 1100).find("ERROR") == std::string::npos);
 }
 
-// A NEGATIVE HDOP IS NOT MERELY ODD -- it bypasses the usability threshold.
-// position_select reads hdop <= 0 as "the receiver reported none", which is
-// treated as usable, so -99 made a fix with unknown geometry beat a clean one
-// from the other receiver.
-static void test_negative_hdop_is_not_reported_rather_than_negative()
+// A HOSTILE HDOP MUST READ AS UNUSABLE, NOT AS UNREPORTED -- and the proof is
+// that it loses the selection, not that the field holds some value.
+//
+// position_select reads hdop <= 0 as "the receiver reported none" and treats
+// that as usable, skipping the threshold. So every value that parsed to 0 got
+// a free pass. The previous version of this test named that hazard in its own
+// comment and then asserted `s.hdop == 0.0` -- i.e. it pinned the bypass.
+//
+// Driven through selection, because that is where the consequence lives: a
+// 1-satellite fix with HDOP 1234.5 used to beat an 11-satellite fix with HDOP
+// 0.8 and be published as hdop 0.00, reading as perfect geometry.
+static void test_hostile_hdop_loses_to_a_clean_fallback_fix()
 {
-    wbr_gps::Snapshot s;
+    const char* hostile[] = {"-99", "1e300", "1234.5", "1e400", "-0.001"};
+    for (const char* bad : hostile) {
+        wbr_gps::Snapshot s;
+        std::string gga = std::string("$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,01,")
+                        + bad + ",900.0,M,,M,,";
+        wbr_gps::nmea_apply(with_checksum(gga), s, 1000);
+        ASSERT_TRUE(s.has_fix);
+        // Never the "unreported" sentinel.
+        ASSERT_TRUE(s.hdop > 0.0);
+        ASSERT_TRUE(s.hdop > wbr_gps::kMaxUsableHdop);
+
+        // And it must lose to a clean fix from the other receiver.
+        wbr_gps::SelectInputs in;
+        in.primary_open     = true;
+        in.primary_has_fix  = true;
+        in.primary_hdop     = s.hdop;
+        in.fallback_open    = true;
+        in.fallback_has_fix = true;
+        in.previous         = wbr_gps::PositionPick::Fallback;
+        in.primary_usable_held_ms = 1000000;   // dwell long satisfied
+        ASSERT_TRUE(wbr_gps::select_position(in) == wbr_gps::PositionPick::Fallback);
+    }
+
+    // An EMPTY field is genuinely "not reported" and must stay 0: HDOP 0 is
+    // physically impossible, so there is nothing to confuse it with.
+    wbr_gps::Snapshot e;
     wbr_gps::nmea_apply(with_checksum(
-        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,-99,900.0,M,,M,,"), s, 1000);
-    ASSERT_TRUE(s.hdop == 0.0);
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,06,,900.0,M,,M,,"), e, 1000);
+    ASSERT_TRUE(e.hdop == 0.0);
 }
 
 // NULL ISLAND IS NOT A FIX.
@@ -347,6 +383,74 @@ static void test_negative_hdop_is_not_reported_rather_than_negative()
 // nmea_coord cannot object -- it rejects SHORT fields for the sibling reason
 // ("a valid fix on the equator"), but a properly zero-padded zero passes every
 // check it makes. A survey row there is wrong by about half the planet.
+// AN OUT-OF-RANGE SPEED MUST NOT SILENCE THE DAEMON.
+//
+// This is the field the absurd-magnitudes test forgot. Its own comment names
+// all three ("hdop, alt_m and speed_kph came straight from strtod") and it
+// asserts on only two, so removing the speed bound reproduced the original
+// defect in full with the whole suite green: one checksum-valid RMC carrying
+// 1e300 made snapshot_to_json return {"class":"ERROR","msg":"encode failed"}
+// for every subsequent snapshot, permanently, and the client reported it as a
+// fresh fix. Mutation-verified: drop the bound in nmea_parser.cpp and this
+// test fails.
+static void test_absurd_speed_does_not_poison_the_snapshot()
+{
+    wbr_gps::Snapshot s;
+    // Establish a good fix first, so the failure mode is "a live fix is
+    // destroyed" rather than "nothing was there anyway".
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,07,1.1,900.0,M,,M,,"), s, 1000);
+    ASSERT_TRUE(s.has_fix);
+
+    for (const char* bad : {"1e300", "1e400", "-1e300", "99999999999999999999.9"}) {
+        std::string rmc = std::string("$GPRMC,123519.00,A,1300.1700,N,07740.7900,E,")
+                        + bad + ",084.4,230394,003.1,W";
+        wbr_gps::nmea_apply(with_checksum(rmc), s, 1000);
+
+        // Finite and in range, so the encoder cannot fail on it.
+        ASSERT_TRUE(s.speed_kph >= 0.0);
+        ASSERT_TRUE(s.speed_kph <= wbr_gps::kMaxSpeedKph);
+
+        const std::string js = wbr_gps::snapshot_to_json(s, 1100);
+        ASSERT_TRUE(js.find("\"class\":\"FIX\"") != std::string::npos);
+        ASSERT_TRUE(js.find("ERROR") == std::string::npos);
+    }
+}
+
+// THE CEILINGS ARE PINNED BY VALUE, not merely "some finite bound exists".
+//
+// With only a 1e300 probe, the admissible window for each constant ran from
+// the happy-path values up to 1e300: setting all three to 1e9 left the suite
+// green. That is the same escape that let kMaxUsableHdop pass at 1e9 and a
+// dwell of 2 ms, which review caught a round earlier in the sibling file.
+static void test_nmea_ceilings_are_calibrated_as_documented()
+{
+    ASSERT_NEAR(wbr_gps::kMaxAltM,     100000.0, 1e-9);
+    ASSERT_NEAR(wbr_gps::kMaxSpeedKph,  10000.0, 1e-9);
+    ASSERT_NEAR(wbr_gps::kMaxHdop,       1000.0, 1e-9);
+    ASSERT_TRUE(wbr_gps::kMaxSatellites == 64);
+
+    // Absolute values, not expressions in the constants, so widening a ceiling
+    // cannot drag the test along with it.
+    wbr_gps::Snapshot s;
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,07,1.1,150000.0,M,,M,,"), s, 1000);
+    ASSERT_NEAR(s.alt_m, 0.0, 1e-9);        // 150 km: above the 100 km ceiling
+
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,07,1.1,40000.0,M,,M,,"), s, 1000);
+    ASSERT_NEAR(s.alt_m, 40000.0, 1e-9);    // 40 km: a balloon, and allowed
+
+    // Satellites is bounded by VALUE too: nmea_small_uint only limits the
+    // digit count, so 9999 used to be published verbatim beside has_fix:true.
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,9999,1.1,900.0,M,,M,,"), s, 1000);
+    ASSERT_TRUE(s.satellites == 0);         // out of range reads as unknown
+    wbr_gps::nmea_apply(with_checksum(
+        "$GPGGA,123519.00,1300.1700,N,07740.7900,E,1,31,1.1,900.0,M,,M,,"), s, 1000);
+    ASSERT_TRUE(s.satellites == 31);        // a real constellation count
+}
+
 static void test_null_island_is_not_a_fix()
 {
     wbr_gps::Snapshot s;
@@ -381,7 +485,9 @@ static void run_tests()
     test_only_measured_qualities_count_as_a_fix();
     test_dead_reckoning_gga_is_not_published_as_a_fix();
     test_absurd_magnitudes_do_not_poison_the_snapshot();
-    test_negative_hdop_is_not_reported_rather_than_negative();
+    test_hostile_hdop_loses_to_a_clean_fallback_fix();
+    test_absurd_speed_does_not_poison_the_snapshot();
+    test_nmea_ceilings_are_calibrated_as_documented();
     test_null_island_is_not_a_fix();
 }
 

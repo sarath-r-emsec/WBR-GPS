@@ -103,6 +103,23 @@ static void test_staleness()
     ASSERT_FALSE(st.current().has_fix);
     ASSERT_NEAR(st.current().lat, 13.0028260, 1e-6);
 
+    // AND THE METADATA MUST NOT GO ON CLAIMING A LIVE FIX.
+    //
+    // This cleared has_fix and nothing else, so fix_quality, satellites and
+    // hdop kept asserting a current fix beside has_fix:false -- and nothing
+    // ever healed it, because healing needs another GGA and the premise is
+    // that none is arriving. Review read a published snapshot an hour after a
+    // receiver fell silent: has_fix:false with fix_quality:1, satellites:12,
+    // hdop:0.90. WBR-GSM's adapter tests fix_quality > 0, so that is
+    // "GPS: FIX" on its display over an hour-old position.
+    ASSERT_EQ(st.current().fix_quality, 0);
+    ASSERT_EQ(st.current().satellites, 0);
+    ASSERT_NEAR(st.current().hdop, 0.0, 1e-9);
+
+    // The retained position itself is untouched: that is the contract, and
+    // age_ms is what tells a consumer how old it is.
+    ASSERT_TRUE(st.current().fix_mono_ms != 0);
+
     // Idempotent: repeating must not advance seq again.
     const uint64_t s = st.seq();
     st.mark_fix_stale_if_older_than(14000, 10000);
@@ -259,6 +276,15 @@ static void test_adopt_position_wakes_clients_for_every_guarded_field()
         {"hdop",        [](wbr_gps::Snapshot& s) { s.hdop        += 0.5; }},
         {"lat",         [](wbr_gps::Snapshot& s) { s.lat         += 0.001; }},
         {"lon",         [](wbr_gps::Snapshot& s) { s.lon         += 0.001; }},
+        // SUB-METRE ROWS, because position_equal's exact compare was only
+        // weakly pinned: the smallest delta in this table was 0.001 deg
+        // (~111 m), so ANY epsilon below that survived. An epsilon of 1e-4
+        // (~11 m) left the suite green while freezing seq for a pedestrian
+        // survey -- at walking pace on a 2 Hz tick a survey moves ~6e-6 deg
+        // per tick, which is exactly the "real slow movement" the comment on
+        // position_equal says the exact compare exists to preserve.
+        {"lat sub-metre", [](wbr_gps::Snapshot& s) { s.lat       += 1e-6; }},
+        {"lon sub-metre", [](wbr_gps::Snapshot& s) { s.lon       += 1e-6; }},
         {"alt_m",       [](wbr_gps::Snapshot& s) { s.alt_m       += 1.0; }},
         {"speed_kph",   [](wbr_gps::Snapshot& s) { s.speed_kph   += 1.0; }},
         {"time_utc",    [](wbr_gps::Snapshot& s) { s.time_utc    = "045520.50"; }},

@@ -197,6 +197,31 @@ static void test_match_is_deterministic_not_readdir_order()
                  wbr_gps::match_in_listing(b, "u-blox"));
 }
 
+// THE TIE-BREAK DIRECTION, which determinism alone does not pin.
+//
+// match_in_listing documents "lexicographically smallest", and
+// test_match_is_deterministic_not_readdir_order compares the function against
+// itself on two orderings -- which a REVERSED total order satisfies perfectly.
+// Mutating `e < result` to `e > result` left device_presence, receiver_paths
+// and two_receivers all passing, because every other test has exactly one
+// candidate per needle so min == max. A composite u-blox presenting -if00 and
+// -if02 is two candidates, and picking -if02 deterministically opens the wrong
+// interface every time.
+static void test_match_picks_the_lexicographically_smallest_candidate()
+{
+    const std::vector<std::string> entries = {
+        "usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if02",
+        "usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00",
+        "usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if01",
+    };
+    const std::string got = wbr_gps::match_in_listing(entries, "u-blox");
+    ASSERT_TRUE(got == "usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00");
+
+    // Same set, reversed input order: the answer must not move.
+    const std::vector<std::string> reversed(entries.rbegin(), entries.rend());
+    ASSERT_TRUE(wbr_gps::match_in_listing(reversed, "u-blox") == got);
+}
+
 static void run_tests()
 {
     test_unreadable_directory_reports_failure_not_emptiness();
@@ -209,6 +234,7 @@ static void run_tests()
     test_position_none_reports_unknown_not_a_guess();
     test_scan_finds_leo_bodnar();
     test_scan_is_case_insensitive();
+    test_match_picks_the_lexicographically_smallest_candidate();
 }
 
 TEST_MAIN

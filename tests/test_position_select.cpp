@@ -58,7 +58,7 @@ static void test_primary_regaining_its_fix_takes_over_again()
     // ...and once it has held sky for the dwell it is preferred once more.
     in.previous            = PositionPick::Fallback;
     in.primary_has_fix     = true;
-    in.primary_fix_held_ms = kHandoverDwellMs;
+    in.primary_usable_held_ms = kHandoverDwellMs;
     ASSERT_TRUE(select_position(in) == PositionPick::Primary);
 }
 
@@ -182,10 +182,10 @@ static void test_hysteresis_applies_only_to_the_switch_back()
     // Getting it back does NOT, until it has held the fix for the dwell.
     a.previous = PositionPick::Fallback;
     a.primary_has_fix = true;
-    a.primary_fix_held_ms = kHandoverDwellMs / 2;
+    a.primary_usable_held_ms = kHandoverDwellMs / 2;
     ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
 
-    a.primary_fix_held_ms = kHandoverDwellMs;
+    a.primary_usable_held_ms = kHandoverDwellMs;
     ASSERT_TRUE(select_position(a) == PositionPick::Primary);
 }
 
@@ -198,7 +198,7 @@ static void test_dwell_never_costs_a_position()
     a.primary_open  = true; a.primary_has_fix  = true;
     a.fallback_open = true; a.fallback_has_fix = false;
     a.previous      = PositionPick::Fallback;
-    a.primary_fix_held_ms = 0;
+    a.primary_usable_held_ms = 0;
     ASSERT_TRUE(select_position(a) == PositionPick::Primary);
 }
 
@@ -268,7 +268,7 @@ static void test_hdop_wandering_the_boundary_does_not_flap()
     SelectInputs a;
     a.primary_open = true;  a.primary_has_fix  = true;
     a.fallback_open = true; a.fallback_has_fix = true;
-    a.primary_fix_held_ms = 60000;        // held a fix throughout
+    a.primary_usable_held_ms = 60000;        // held a fix throughout
     a.previous = PositionPick::Primary;
 
     a.primary_hdop = 19.9; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
@@ -307,10 +307,10 @@ static void test_dwell_measured_in_absolute_milliseconds()
     a.previous = PositionPick::Fallback;
     a.primary_hdop = 1.0;
 
-    a.primary_fix_held_ms = 0;    ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
-    a.primary_fix_held_ms = 100;  ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
-    a.primary_fix_held_ms = 4999; ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
-    a.primary_fix_held_ms = 5000; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
+    a.primary_usable_held_ms = 0;    ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_usable_held_ms = 100;  ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_usable_held_ms = 4999; ASSERT_TRUE(select_position(a) == PositionPick::Fallback);
+    a.primary_usable_held_ms = 5000; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
 }
 
 static void run_tests()

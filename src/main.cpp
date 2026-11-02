@@ -83,7 +83,21 @@ struct Options {
     std::string serial_path;                     // empty: auto-discover
     std::string hid_path;                        // empty: auto-discover
     std::string lock_path   = "/run/wbr-gps/wbr-gpsd.pid";
-    std::string group       = "dialout";         // empty: leave ownership alone
+    // DEFAULT EMPTY: leave socket ownership alone.
+    //
+    // This defaulted to "dialout", and every launcher, test and documented
+    // invocation passes --group "" explicitly -- so the default was reachable
+    // only by typing the binary by hand, and it quietly did the opposite of
+    // what the deployment wants. The chown SUCCEEDS unprivileged, because
+    // POSIX lets a file owner set the group to any of its supplementary
+    // groups and the operator is in dialout, so a hand-started daemon handed
+    // its socket to the whole dialout group.
+    //
+    // tmpfiles/wbr-gps.conf reasons at length about the socket being
+    // operator-only on the supported path. That was true but accidental: it
+    // held because every caller remembered the flag, not because the daemon
+    // defaults to the safe thing. Now it is structural.
+    std::string group;
     // Empty: scan the compiled-in /dev/serial/by-id. An override exists so the
     // TWO-RECEIVER path can be driven by a test: with --serial the daemon
     // services only the primary slot, so every test that pinned a path pinned
@@ -263,9 +277,9 @@ int main(int argc, char** argv)
 
     // Which receiver was selected last tick; decides NMEA forwarding.
     PositionPick selected = PositionPick::None;
-    // Monotonic time at which the primary's current run of fixes began, 0
-    // while it has none. Feeds SelectInputs::primary_fix_held_ms.
-    int64_t      primary_fix_since_ms = 0;
+    // Monotonic time at which the primary's current run of being USABLE began,
+    // 0 while it is not. Feeds SelectInputs::primary_usable_held_ms.
+    int64_t      primary_usable_since_ms = 0;
     // close_receiver() is defined before publish(), so it flags rather than
     // calls; the dispatch loop drains the flag once the batch is processed.
     bool republish_after_close = false;
@@ -334,13 +348,26 @@ int main(int argc, char** argv)
         primary.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
         fallback.store.mark_fix_stale_if_older_than(t, opt.stale_ms);
 
-        // How long the primary has CONTINUOUSLY held a fix. Reset the instant
-        // it loses one, so a receiver that flickers never accumulates dwell
+        // How long the primary has CONTINUOUSLY been USABLE. Reset the instant
+        // it stops being, so a receiver that flickers never accumulates dwell
         // and never wins the switch-back early.
-        if (primary.store.current().has_fix) {
-            if (primary_fix_since_ms == 0) primary_fix_since_ms = t;
+        //
+        // Keyed on usability rather than on has_fix, and measured against the
+        // STRICTER of the two thresholds. An HDOP swinging wider than the
+        // hysteresis band -- 9 to 31 under canopy, measured -- never drops the
+        // fix, so a fix-keyed clock stayed saturated and the dwell never
+        // engaged on the one transition that flaps. Requiring kRecoverUsable
+        // for the full dwell means "solidly good for 5 s", which is the
+        // question the switch-back is actually asking; the lenient threshold
+        // exists to let the primary KEEP the pick, and when it holds the pick
+        // this clock is not consulted at all.
+        const Snapshot pcur = primary.store.current();
+        const bool primary_usable_now =
+            pcur.has_fix && (pcur.hdop <= 0.0 || pcur.hdop <= kRecoverUsableHdop);
+        if (primary_usable_now) {
+            if (primary_usable_since_ms == 0) primary_usable_since_ms = t;
         } else {
-            primary_fix_since_ms = 0;
+            primary_usable_since_ms = 0;
         }
 
         SelectInputs si;
@@ -349,8 +376,13 @@ int main(int argc, char** argv)
         si.fallback_open    = fallback.src.fd() >= 0;
         si.fallback_has_fix = fallback.store.current().has_fix;
         si.primary_hdop     = primary.store.current().hdop;
-        si.primary_fix_held_ms =
-            primary_fix_since_ms == 0 ? 0 : (t - primary_fix_since_ms);
+        si.primary_usable_held_ms =
+            primary_usable_since_ms == 0 ? 0 : (t - primary_usable_since_ms);
+        // "Holds a position worth keeping" == it measured one and has not been
+        // reset since. close_receiver() resets the store, so a closed receiver
+        // correctly reports false.
+        si.primary_has_retained_position  = primary.store.current().fix_mono_ms != 0;
+        si.fallback_has_retained_position = fallback.store.current().fix_mono_ms != 0;
         si.previous         = selected;
 
         const PositionPick pick = select_position(si);
@@ -661,10 +693,18 @@ int main(int argc, char** argv)
             // second-guessed.
             // --- receivers: keep both open, then choose -----------------
             //
-            // One scan PER RECEIVER per tick (two opendir walks), and those
-            // results feed both the open decision and the published label, so
-            // nothing is scanned twice for different purposes. An earlier
-            // comment here claimed "one scan"; a reviewer counted.
+            // ONE listing per tick, feeding both the open decision and the
+            // published label, so nothing is scanned twice for different
+            // purposes. The only opendir is the list_by_id call above;
+            // everything below matches against that vector.
+            //
+            // This comment has now been wrong in both directions. It first
+            // claimed "one scan" when there were genuinely two or three
+            // independent walks; the commit that "corrected" it replaced that
+            // with "two opendir walks" AFTER the scan had been consolidated,
+            // so it was wrong again and contradicted the accurate "ONE listing
+            // per tick" comment fifty-eight lines above it. Counted directly
+            // this time: one.
             // The by-id scan failing is worth saying out loud, once per
             // outage. The cause is already logged by list_by_id; this is the
             // CONSEQUENCE, which previously lived only in a source comment no

@@ -34,6 +34,26 @@ namespace {
 // be the tidier shape: WBR-GSM compiles against this header and reads s.lat,
 // s.has_fix, s.fix_quality and the rest directly, and that repo is not ours
 // to change.
+// A TRIPWIRE, because nothing else couples this list to Snapshot.
+//
+// The list below is the single source of truth for "which fields are position
+// payload", used by both position_equal and copy_position. That was the point
+// of replacing four hand-written field lists with it -- but adding a member to
+// Snapshot and forgetting to add it here is still silent: the compare ignores
+// it and the copy drops it. test_state_store walks the list against itself, so
+// it cannot notice either. Review confirmed the omission is real: fix_age_ms
+// looks like position payload and is not in the list (harmless today only
+// because the daemon never writes it -- json_io recomputes age locally -- but
+// snapshot_from_json does populate it).
+//
+// So fail the build when Snapshot changes size, and make whoever changed it
+// come and look at this list. A deliberate change is one line to update.
+static_assert(sizeof(Snapshot) == 144,
+              "Snapshot changed size: check whether the new member belongs in "
+              "each_position_member() below, then update this number. "
+              "position_equal and copy_position both walk that list, so a "
+              "member missing from it is silently neither compared nor copied.");
+
 template <class Fn>
 void each_position_member(Fn&& fn)
 {
@@ -165,6 +185,30 @@ void StateStore::mark_fix_stale_if_older_than(int64_t now_mono_ms, int64_t max_a
     if (!snap_.has_fix) return;                 // already stale: idempotent
     if (now_mono_ms - snap_.fix_mono_ms <= max_age_ms) return;
     snap_.has_fix = false;
+
+    // AND DROP THE QUALITY THE SILENCE DID NOT EARN.
+    //
+    // This cleared has_fix and nothing else, so fix_quality, satellites and
+    // hdop went on asserting a live fix beside has_fix:false. nmea_apply's
+    // no-fix branch was taught this rule for exactly one reason -- a consumer
+    // applying the conventional NMEA test (fix_quality > 0) reads it as a live
+    // fix, and WBR-GSM's adapter does precisely that -- and the staleness path
+    // never learned it.
+    //
+    // It is worse here than in the sentence case, because nothing heals it.
+    // Recovering needs another GGA, and the whole premise is that none is
+    // arriving. Review measured a published snapshot an hour after a receiver
+    // fell silent: has_fix:false with fix_quality:1, satellites:12, hdop:0.90
+    // -- i.e. "GPS: FIX" on the monitor over an hour-old position, for a
+    // receiver whose USB had stalled or whose antenna had been unscrewed.
+    //
+    // lat/lon/fix_mono_ms deliberately survive: that is the retention
+    // contract, and age_ms is what tells a consumer how old they are. What
+    // cannot survive is metadata claiming the fix is current.
+    snap_.fix_quality = 0;
+    snap_.satellites  = 0;
+    snap_.hdop        = 0.0;
+
     bump();
 }
 

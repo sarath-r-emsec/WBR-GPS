@@ -73,9 +73,35 @@ struct SelectInputs {
     // for.
     double primary_hdop = 0.0;
 
-    // How long the primary has CONTINUOUSLY held a fix, 0 when it has none.
-    // Feeds the dwell below.
-    int64_t primary_fix_held_ms = 0;
+    // How long the primary has CONTINUOUSLY been USABLE -- holding a fix whose
+    // HDOP passes the threshold -- 0 when it is not usable now.
+    //
+    // This was keyed on has_fix alone, and the comment below diagnosed exactly
+    // why that is wrong ("the dwell clock is keyed on has_fix and the primary
+    // never lost its fix; only its USABILITY flipped") and then fixed
+    // something else instead. Two thresholds only damp oscillations narrower
+    // than kMaxUsableHdop - kRecoverUsableHdop = 5.0. Review measured an HDOP
+    // swing of 9 to 31 -- normal behaviour as satellites drop in and out under
+    // canopy, i.e. the conditions this design exists for -- producing SEVEN
+    // source changes in eight samples, because the fix never dropped and the
+    // dwell therefore never engaged. Keyed on usability, the dwell engages on
+    // exactly the transition that flaps.
+    int64_t primary_usable_held_ms = 0;
+
+    // Whether each receiver currently holds a position worth publishing: it
+    // measured one at some point and has not been reset since. Equivalent to
+    // fix_mono_ms != 0 in that receiver's own store.
+    //
+    // Needed because "no fix anywhere" is not one state but two, and the rule
+    // used to conflate them. A receiver that is merely ATTACHED has an
+    // all-zero store, so naming it discarded the other receiver's retained
+    // position: published lat/lon became 0,0, fix_age_ms became -1 and
+    // last_known became null, two seconds after a real fix. Review reproduced
+    // that end to end against the daemon with the ordinary bench setup -- the
+    // survey receiver indoors and blind, the GPSDO holding lock and then
+    // falling silent.
+    bool primary_has_retained_position  = false;
+    bool fallback_has_retained_position = false;
 
     // What was picked last time. The one piece of history the rule gets.
     PositionPick previous = PositionPick::None;
