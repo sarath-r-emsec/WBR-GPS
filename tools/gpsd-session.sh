@@ -35,13 +35,17 @@
 #
 #     launcher --> (setsid) watchdog --> wbr-gpsd     [setpriv --pdeathsig TERM]
 #
-# The watchdog polls the holders directory once a second and PRUNES entries
-# whose pid is no longer alive. When none remain it exits, and pdeathsig makes
-# the kernel kill the daemon -- so a launcher dying by any means eventually
-# releases the device without anything having to run in that launcher.
+# The watchdog polls the holders directory once a second and prunes entries
+# that are no longer live. A holder counts as live only if BOTH its file is
+# locked AND the pid in its name is running -- see the prune loop for why
+# either test alone is wrong. (An earlier version of this sentence described
+# the pid-only rule, which the lock was added to replace.) When none remain the
+# watchdog exits, and pdeathsig makes the kernel kill the daemon -- so a
+# launcher dying by any means eventually releases the device without anything
+# having to run in that launcher.
 #
 # IT ALSO SUPERVISES. While any holder is still alive the watchdog restarts a
-# daemon that has died, giving up only after ten consecutive failures. Without
+# daemon that has died, giving up after the eleventh consecutive failure. Without
 # this the watchdog exited the moment the daemon went away, so a crash
 # mid-survey cost the position for the whole rest of the drive -- nothing was
 # left watching, and drive-survey.sh had already exec`d into the survey. The
@@ -78,7 +82,12 @@ _wbr_gpsd_binary() {
 # running daemon, so connect rather than trusting -S.
 _wbr_gpsd_answering() {
     [[ -S "$WBR_GPSD_SOCK" ]] || return 1
-    timeout 3 python3 - "$WBR_GPSD_SOCK" <<'PY' 2>/dev/null
+    # -I: isolated mode. Without it CPython prepends the CWD to sys.path for
+    # both `-` and `-c`, so a socket.py planted in whatever directory the
+    # launcher was started from is imported and executed as the operator --
+    # demonstrated. It also drops PYTHON* environment influence, which is
+    # strictly better for a probe inheriting an unknown environment.
+    timeout 3 python3 -I - "$WBR_GPSD_SOCK" <<'PY' 2>/dev/null
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(1.5)
@@ -99,67 +108,119 @@ PY
 # gsm_monitor and bwi_server from OTHER repos, which may not have migrated, so
 # the GUI merging first would silently break them.
 #
-# Rather than demanding the repos merge in lockstep, look at the binaries.
-# The ONLY question that matters is whether a binary can open the device, so
-# that is the only thing tested:
+# Rather than demanding the repos merge in lockstep, look at the binaries. The
+# question is whether a binary CAN REACH THE DAEMON, because that is the one
+# thing a binary actually tells you:
 #
-#   references /dev/ttyACM or serial/by-id .. CAN open it -> UNMIGRATED
-#   references neither ..................... cannot -> safe
-#   not installed .......................... cannot be broken -> safe
+#   carries the wbr-gpsd client marker .. can reach it -> safe
+#   no marker, references a device path . cannot reach it and opens the
+#                                         device directly -> UNMIGRATED
+#   no marker, no device path ........... unrelated -> safe
+#   not installed ....................... cannot be broken -> safe
 #
-# An earlier version checked for the string "wbr-gpsd" FIRST and treated a hit
-# as proof of migration. That was wrong, and it took a build to notice: since
-# WBR-GPS became an optional dependency, a consumer built WITHOUT it still
-# carries "wbr-gpsd" in its help text ("--gps-socket is ignored: this build has
-# no wbr-gpsd client") while opening /dev/ttyACM0 directly. Measured on a
-# standalone phase2_server: 2 wbr-gpsd strings AND 2 device strings. The old
-# order classified it as migrated and would have started the daemon on top of
-# it -- precisely the breakage this guard exists to prevent.
+# TWO EARLIER VERSIONS OF THIS TEST WERE WRONG IN OPPOSITE DIRECTIONS, and the
+# shape of both mistakes is worth keeping.
 #
-# Testing only for device paths cannot make that mistake. A migrated binary has
-# NONE: the client library contains no device code by construction, and
-# tests/check_no_device_access.sh fails the build if that ever changes. Verified
-# on the real binaries -- daemon-build gsm_monitor and phase2_server both have
-# zero device strings; the standalone builds of each have two.
+# The first checked for the string "wbr-gpsd" and treated a hit as proof of
+# migration. A consumer built WITHOUT the client still carries that string in
+# its help text ("--gps-socket is ignored: this build has no wbr-gpsd client")
+# while opening /dev/ttyACM0 directly, so it failed OPEN: it started the daemon
+# on top of an unmigrated consumer.
 #
-# The failure direction is also right. A false "unmigrated" (some unrelated
-# binary happens to embed a tty path) only declines to start the daemon, and
-# every program keeps working exactly as it did before wbr-gpsd existed.
+# The second -- device paths only -- failed CLOSED on every real consumer, and
+# the comment here asserted that it could not: "a migrated binary has NONE: the
+# client library contains no device code by construction". The library's half of
+# that is true and the conclusion does not follow, because the CONSUMER's own
+# code may mention a device path without opening one. Measured on the real
+# daemon builds rather than assumed:
 #
-# Self-correcting: as each program migrates, this starts passing on its own,
-# with no coordination between repos.
-_wbr_gpsd_unmigrated_consumers() {
-    local b out=""
+#   phase2_server  1 hit -- its own diagnostic, "GPS is served by wbr-gpsd,
+#                  which discovers the receiver itself via /dev/serial/by-id",
+#                  i.e. the message that says it does NOT open the device
+#   gsm_monitor    2 hits -- /dev/serial/by-id and /dev/ttyACM0, unavoidable
+#                  because gps_service.h compiles its standalone backend in
+#                  unconditionally, whichever backend is chosen at runtime
+#
+# So this guard refused to start the daemon for BOTH consumers: GPS silently
+# unavailable on the supported launcher path. Review found it; the suite did
+# not, because no test ran the guard against a real binary. One now does.
+#
+# The marker is decidable where the old test was not. "Mentions a path" and
+# "opens it" are different facts and the second is not visible statically, but
+# "has a client" is: a build with no client has no way to reach the daemon, so
+# claiming the port genuinely starves it. A build that has one can reach it, and
+# which backend it picks at runtime is the operator's choice -- not something a
+# launcher should override by refusing to start.
+#
+# The failure direction is still right. A false "unmigrated" only declines to
+# start the daemon, and every program keeps working as it did before wbr-gpsd
+# existed. Self-correcting too: as each program links the client, this starts
+# passing on its own, with no coordination between repos.
+#
+# The marker is defined in src/client.cpp as a .rodata string, deliberately not
+# a symbol name -- `strings` reads symbol tables, so a symbol would work until
+# the first consumer shipped stripped.
+# Must match kClientMarker in src/client.cpp exactly.
+_WBR_GPSD_CLIENT_MARKER="wbr-gpsd-client-present-v1"
 
-    # WITHOUT `strings` THIS GUARD FAILS OPEN, so refuse rather than guess.
+_wbr_gpsd_unmigrated_consumers() {
+    local b out="" missing=""
+
+    # WITHOUT `strings` OR `grep` THIS GUARD FAILS OPEN, so refuse rather than
+    # guess.
     #
-    # The comment below reasons about false POSITIVES -- an unrelated binary
+    # The comment above reasons about false POSITIVES -- an unrelated binary
     # that happens to embed a tty path only declines to start the daemon, and
     # everything keeps working as it did. But the guard failing the other way
-    # is not symmetric: a missing `strings` makes every scan come back empty,
-    # which reads as "everything is migrated", so the daemon claims the port
-    # and starves a consumer that still opens the device directly. That is the
+    # is not symmetric: with no `strings` every scan comes back empty, which
+    # reads as "everything is migrated", so the daemon claims the port and
+    # starves a consumer that still opens the device directly. That is the
     # exact breakage this function exists to prevent. binutils is absent from
     # plenty of minimal images.
+    #
+    # `grep` is checked for the same reason and it is not paranoia: inside a
+    # pipeline a missing grep exits 127, the `if` reads false, and the consumer
+    # is silently reported as migrated. Review found that hole still open after
+    # the `strings` half was closed -- the same bug one layer down. Checking
+    # both up front is also what lets the loop below pipe into grep without
+    # having to distinguish "no match" from "no grep".
     #
     # Reporting every caller as unmigrated keeps the failure in the safe
     # direction: no daemon, and every program behaves as it did before
     # wbr-gpsd existed.
-    if ! command -v strings >/dev/null 2>&1; then
+    #
+    # Note the basenames below use ${b##*/} rather than basename(1): basename
+    # is an external command, so it is missing in exactly the situation this
+    # branch exists for. With PATH emptied, the fail-closed path called
+    # basename, got nothing, and produced an EMPTY result -- which reads as
+    # "everything is migrated" and fails open after all. The new guard test
+    # caught that immediately.
+    command -v strings >/dev/null 2>&1 || missing="strings"
+    command -v grep    >/dev/null 2>&1 || missing="${missing:+$missing and }grep"
+    if [[ -n "$missing" ]]; then
         for b in "$@"; do
             [[ -n "$b" && -x "$b" ]] || continue
-            out+="${out:+, }$(basename "$b")"
+            out+="${out:+, }${b##*/}"
         done
         if [[ -n "$out" ]]; then
-            echo "$out (cannot verify: 'strings' is not installed -- install binutils)"
+            echo "$out (cannot verify: $missing not installed)"
         fi
         return 0
     fi
 
     for b in "$@"; do
         [[ -n "$b" && -x "$b" ]] || continue
+
+        # Has a client -> can reach the daemon -> its backend choice at runtime
+        # is the operator's, not ours to pre-empt.
+        if strings "$b" 2>/dev/null | grep -qF "$_WBR_GPSD_CLIENT_MARKER"; then
+            continue
+        fi
+
+        # No client, so the daemon is unreachable from it. Does it open a
+        # device itself? Then taking the port really would starve it.
         if strings "$b" 2>/dev/null | grep -qE "/dev/ttyACM|serial/by-id"; then
-            out+="${out:+, }$(basename "$b")"
+            out+="${out:+, }${b##*/}"
         fi
     done
     [[ -n "$out" ]] && echo "$out"
@@ -182,6 +243,27 @@ wbr_gpsd_session_start() {
         return 0
     fi
 
+    # flock(1) IS THE ONE MISSING TOOL THAT FAILS UNSAFE, so refuse up front.
+    #
+    # The watchdog's liveness test is `! flock -x -n "$f" true && kill -0`.
+    # With no flock the command exits 127, `!` reads that as "locked", and the
+    # rule silently degrades to pid-only -- the exact scheme the lock was added
+    # to replace, in which a forged or recycled-pid holder pins the GPSDO with
+    # TIOCEXCL and nothing frees it. Review reproduced that: an UNLOCKED holder
+    # naming an unrelated live process kept the daemon alive after the real
+    # launcher was -9'd.
+    #
+    # Every other tool this file needs fails safe when absent -- no setsid
+    # means no watchdog and no daemon, no setpriv or ps means the watchdog
+    # gives up after its restart budget. flock is the exception, so it is the
+    # one worth a preflight check. util-linux is not always in a minimal image.
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "[gps] flock(1) not found (install util-linux) -- GPS unavailable." >&2
+        echo "[gps] Refusing rather than running with a holder test that cannot" >&2
+        echo "[gps] tell a dead holder from a live one." >&2
+        return 0
+    fi
+
     # Register BEFORE starting anything, so a watchdog that is already running
     # is unlikely to observe an empty holders directory and shut down during a
     # handover. This NARROWS that race, it does not close it: the watchdog's
@@ -193,9 +275,50 @@ wbr_gpsd_session_start() {
     # no daemon and starts its own, so the outcome is a brief GPS gap, never a
     # held-by-nothing device. Raised by an independent audit after an earlier
     # version of this comment claimed the race was eliminated.
-    mkdir -p "$WBR_GPSD_HOLDERS" 2>/dev/null || true
+    # 0700, NOT the umask default. tmpfiles/wbr-gps.conf governs only the
+    # parent, so `mkdir -p` here left holders at 0775 under the usual 0002
+    # umask -- group-writable. Neither holder open below can use O_NOFOLLOW
+    # (the shell has no such redirection), so a symlink planted at
+    # holders/<pid> gets truncated and appended to instead: review demonstrated
+    # it emptying a file. The parent being 0750 is what made that
+    # operator-only, which is a different statement from it being safe.
+    mkdir -m 0700 -p "$WBR_GPSD_HOLDERS" 2>/dev/null || true
     local _hf="$WBR_GPSD_HOLDERS/$$"
-    if : >"$_hf" 2>/dev/null; then
+
+    # REGISTER UNDER A HIDDEN NAME, THEN RENAME INTO PLACE.
+    #
+    # The obvious order -- create holders/<pid>, open it, lock it -- has a race
+    # that review reproduced. Between the open and the `flock` the file exists,
+    # is UNLOCKED, and names a live pid, which is exactly the state the
+    # watchdog's prune classifies as dead:
+    #
+    #     if ! flock -x -n "$f" true && kill -0 "$pid"
+    #
+    # `flock -x -n` succeeds on an unlocked file, so `!` is false and the file
+    # is deleted. The launcher then locks an inode with no name and reports
+    # "joined as holder <pid>" having registered nothing. When the other
+    # launcher leaves, the watchdog sees no holders and kills the daemon while
+    # this one is still running and still needs it.
+    #
+    # Measured window 0.5-3 ms against a 1 Hz poll, so ~0.1-0.4% per launcher
+    # that joins an existing daemon. The concrete case is drive-survey.sh
+    # joining a session the GUI started: close the GUI and the survey loses
+    # position for the rest of the drive. Worse than the handover race admitted
+    # below, which costs a brief gap, because this one looks like success.
+    #
+    # `.reg.<pid>` is invisible to the watchdog: its prune globs "$HOLDERS"/*,
+    # which does not match a leading dot. So the file is created, opened and
+    # LOCKED while unprunable, and rename(2) then publishes it atomically with
+    # the lock already on the inode. There is no window in which a visible
+    # holder file is unlocked.
+    #
+    # `touch` rather than `: >`: a redirection failure is reported by the shell
+    # before the 2>/dev/null on the same line takes effect (redirections apply
+    # left to right), so the old form leaked a raw "line 198: Permission
+    # denied" past the handler and the operator saw a bash line number instead
+    # of a [gps] message.
+    local _reg="$WBR_GPSD_HOLDERS/.reg.$$"
+    if touch "$_reg" 2>/dev/null; then
         # AND HOLD A SHARED LOCK ON IT for as long as this process lives.
         #
         # A pid is not a handle. Pruning by `kill -0 <name>` is wrong in two
@@ -205,17 +328,52 @@ wbr_gpsd_session_start() {
         # live process fails with EPERM, which reads as dead and evicts a
         # holder that is still running.
         #
-        # A flock has neither problem. The kernel drops it when the holder
-        # dies by ANY means, including -9, with nothing to poll and nothing to
-        # misread. Verified that the descriptor survives the exec in
-        # drive-survey.sh, which is what makes this usable here at all.
+        # A LOCK ALONE DOES NOT FIX THAT, and an earlier version of this
+        # comment said it did -- "the kernel drops it when the holder dies by
+        # ANY means, including -9, with nothing to poll and nothing to
+        # misread". That is false, and the watchdog comment forty lines below
+        # spends a paragraph explaining why: a flock lives on the open file
+        # DESCRIPTION, so a -9'd launcher's surviving children keep it held.
+        # The two assertions sat in the same file, contradicting each other,
+        # until review pointed it out. The prune therefore needs BOTH halves,
+        # and the pid half is the one that handles -9.
+        #
+        # What the lock does buy is the other direction: a forged or stale
+        # file naming a live pid is not mistaken for a live holder, because
+        # whoever planted it did not lock it.
         #
         # Append, not truncate: the file already exists from the line above,
         # so this open cannot fail and take the launcher down with it.
-        exec {WBR_GPSD_HOLDER_FD}>>"$_hf"
+        exec {WBR_GPSD_HOLDER_FD}>>"$_reg"
         flock -s "$WBR_GPSD_HOLDER_FD" 2>/dev/null || true
+
+        # Publish it, lock and all. Only now is this process a holder.
+        if mv -f "$_reg" "$_hf" 2>/dev/null; then
+            WBR_GPSD_HELD=1
+        else
+            # Could not publish: drop the fd and the temp file rather than
+            # leaving a locked orphan and a HELD flag that would make
+            # session_stop rm a holder this process never registered.
+            exec {WBR_GPSD_HOLDER_FD}>&- 2>/dev/null || true
+            WBR_GPSD_HOLDER_FD=
+            rm -f "$_reg" 2>/dev/null || true
+            echo "[gps] could not register a GPS holder in $WBR_GPSD_HOLDERS" >&2
+        fi
+    else
+        # WBR_GPSD_HELD stays unset. It used to be set here unconditionally,
+        # which was harmless for the device (the watchdog saw no holders and
+        # exited) but made session_stop rm a file this process never created,
+        # and left the operator reading "did not come up" with no cause.
+        echo "[gps] cannot write $WBR_GPSD_HOLDERS -- GPS will be unavailable" >&2
     fi
-    WBR_GPSD_HELD=1
+
+    # No holder, no daemon. The watchdog's first poll would find an empty
+    # holders directory, exit, and pdeathsig would kill the daemon it had just
+    # started -- so starting one here only takes the GPSDO for a second and
+    # hands an unmigrated consumer an EBUSY on the way past.
+    if [[ "$WBR_GPSD_HELD" != "1" ]]; then
+        return 0
+    fi
 
     # Refuse to claim the device if it would starve a consumer that still opens
     # it directly. Checked BEFORE the already-running test: if another launcher
@@ -243,28 +401,61 @@ wbr_gpsd_session_start() {
 
         # DROP THE HOLDER LOCK THIS WATCHDOG JUST INHERITED.
         #
-        # This line is the whole reason the -9 case works. A flock lives on
-        # the open file DESCRIPTION, not on the descriptor, so every process
-        # inheriting that descriptor shares the lock. The holder fd is opened
-        # WITHOUT FD_CLOEXEC on purpose, because drive-survey.sh replaces
-        # itself with the survey and the holder must survive that, and this
-        # watchdog is forked afterwards. Without the close below, the
+        # A flock lives on the open file DESCRIPTION, not on the descriptor, so
+        # every process inheriting that descriptor shares the lock. The holder
+        # fd is opened WITHOUT FD_CLOEXEC on purpose, because drive-survey.sh
+        # replaces itself with the survey and the holder must survive that, and
+        # this watchdog is forked afterwards. So without this close the
         # watchdog, the daemon it spawns and even its sleep all hold the
-        # launcher lock, so the prune test can never acquire it and a
-        # launcher killed with -9 pins the daemon FOREVER, holding the GPSDO
-        # with TIOCEXCL.
+        # launcher lock, and the prune lock test can never acquire it.
         #
-        # That is the exact case the header above claims to survive, and it
-        # was a regression that arrived with the flock holders: the pid
-        # scheme they replaced handled -9 correctly. Found by adversarial
-        # testing, not by the suite, because check_watchdog_restarts.sh
-        # killed the DAEMON and never the launcher.
-        if [ -n "$HFD" ]; then eval "exec ${HFD}>&-" 2>/dev/null || true; fi
+        # THIS LINE IS NOT WHAT MAKES THE -9 CASE WORK, and an earlier version
+        # of this comment said it was ("the whole reason"). Mutation testing
+        # disproved it both ways: delete this line and both watchdog tests
+        # still pass, because the `kill -0 "$pid"` half of the prune rule
+        # notices the launcher is gone regardless of who holds the lock. Keep
+        # this line but reduce the rule to lock-only and
+        # check_watchdog_releases_on_sigkill FAILS. The pid half is the
+        # mechanism; this close is defence in depth that keeps the lock half
+        # meaningful for the file of a launcher that was killed with -9.
+        #
+        # The distinction matters because the wrong attribution invites a real
+        # regression: someone reads "we close the fd, so the kill -0 is
+        # redundant", removes the pid half, and the suite stays green while a
+        # a -9 launcher surviving child pins the GPSDO with TIOCEXCL forever.
+        # That regression has already shipped here once -- it arrived with the
+        # flock holders, and the pid scheme they replaced handled -9 correctly.
+        # Found by adversarial testing, not by the suite, because
+        # check_watchdog_restarts.sh killed the DAEMON and never the launcher.
+        # Validated before the eval. HFD comes from WBR_GPSD_HOLDER_FD, which
+        # bash sets to an integer -- but only inside the `if touch` branch, so
+        # a launcher whose holder creation failed passes through whatever it
+        # inherited from the environment, and that string was evaluated. Review
+        # built a working payload: `0>&- ; <command> ; ` runs the command,
+        # because an `exec` carrying only redirections does not replace the
+        # shell, and the 2>/dev/null makes it silent. The preconditions are
+        # operator-side, so it was never a privilege boundary -- but this is
+        # the one code path whose whole job is the kill -9 safety property, and
+        # the guard costs nothing.
+        if [[ "$HFD" =~ ^[0-9]+$ ]]; then eval "exec ${HFD}>&-" 2>/dev/null || true; fi
 
         start_daemon() {
+            # KEEP THE DAEMON LOG. This was >/dev/null 2>&1, so every one of
+            # the daemons own diagnostics was discarded on the supported path:
+            # "another daemon holds <lock>", "TIOCEXCL failed on ...", "no such
+            # group", "at the 64 client cap, refusing further connections",
+            # "refusing to broadcast a FIX containing a newline", "pausing
+            # accept for 1000 ms". A tampering attempt or a permission
+            # misconfiguration left no trace at all, and install.sh conceded
+            # this by telling the operator to re-run the daemon by hand to see
+            # why it failed. 0640, in the runtime directory that is already
+            # 0750, and it goes away with /run on reboot.
+            local log="$DIR/wbr-gpsd.log"
+            : >>"$log" 2>/dev/null || true
+            chmod 0640 "$log" 2>/dev/null || true
             setpriv --pdeathsig TERM "$BIN" \
                 --socket "$SOCK" --lock "$DIR/wbr-gpsd.pid" --group "" \
-                >/dev/null 2>&1 &
+                >>"$log" 2>&1 &
             DPID=$!
         }
 
@@ -318,8 +509,24 @@ wbr_gpsd_session_start() {
                 # alive, and a file named for ANY live pid -- touch
                 # holders/1 -- pinned the daemon under the old rule.
                 #
-                # Together they are tight. A forged file is unlocked. An
-                # orphaned child holds the lock but its parent pid is gone.
+                # Together they cover the failure of the other, which is not
+                # same as being airtight, and an earlier version of this
+                # comment overclaimed ("Together they are tight. A forged file
+                # is unlocked."). A forged file is unlocked only if whoever
+                # planted it declines to lock it. Review planted a holder named
+                # for an unrelated live `sleep 900` and held a lock on it with
+                # a second `setsid flock`: both halves read live and the daemon
+                # stayed up indefinitely after the last real holder died. The
+                # non-adversarial version is pid recycling inside the 1 s poll
+                # window, which self-corrects when the reusing process exits.
+                #
+                # What bounds this is the directory, not the rule: holders is
+                # created 0700 inside a 0750 parent, so only the operator can
+                # plant anything here, and the operator can stop the daemon by
+                # hand anyway. It is written down because the previous wording
+                # claimed a property the rule does not have.
+                #
+                # An orphaned child holds the lock but its parent pid is gone.
                 # A live launcher satisfies both, through an exec and all.
                 #
                 # Known gap: kill -0 on another user process returns EPERM and
@@ -355,7 +562,8 @@ wbr_gpsd_session_start() {
                 wait "$DPID" 2>/dev/null                # reap, ignore status
                 fails=$((fails + 1))
                 if [ "$fails" -gt 10 ]; then
-                    # Ten failures in ten seconds is not a crash to ride out,
+                    # Eleven failures in eleven seconds is not a crash to ride
+                    # out (the test is -gt 10, so the tenth still restarts),
                     # it is a daemon that cannot run here -- a missing device
                     # node, a bad argument, a port taken by something else.
                     # Spinning forever would hide that. Giving up keeps the

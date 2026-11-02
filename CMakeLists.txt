@@ -135,6 +135,25 @@ add_test(NAME watchdog_releases_on_sigkill
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_watchdog_releases_on_sigkill.sh
                  ${CMAKE_CURRENT_BINARY_DIR}/wbr-gpsd)
 
+# TWO CONCURRENT LAUNCHERS. Both watchdog tests use exactly one, and reference
+# counting only means anything with more than one: a joining launcher's holder
+# was created unlocked for a few ms, which is the state the prune treats as
+# dead, so the watchdog deleted a live claim and the daemon died when the FIRST
+# launcher left. RUN_SERIAL because it starts real daemons.
+add_test(NAME two_launchers
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_two_launchers.sh
+                 ${CMAKE_CURRENT_BINARY_DIR}/wbr-gpsd)
+set_tests_properties(two_launchers PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+
+# THE CONSUMER GUARD, against real compiled binaries. It shipped broken in both
+# directions -- failing open onto an unmigrated consumer, then failing closed on
+# every real consumer so the daemon never started at all -- and neither was
+# catchable without running it against a binary.
+add_test(NAME consumer_guard
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_consumer_guard.sh
+                 $<TARGET_FILE:wbr_gps_core>)
+set_tests_properties(consumer_guard PROPERTIES TIMEOUT 180)
+
 add_executable(test_two_receivers tests/test_two_receivers.cpp)
 target_include_directories(test_two_receivers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_compile_definitions(test_two_receivers PRIVATE
@@ -167,3 +186,13 @@ add_test(NAME no_device_access
 # positionally, so its argument parsing is load-bearing.
 add_test(NAME gpsq_args
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpsq_args.py)
+
+# These all start a real daemon that claims both receivers with TIOCEXCL, so
+# under `ctest -j` they contend and the failure surfaces as flakiness in
+# whichever lost. Serialise them rather than debugging that later.
+foreach(t watchdog_restarts watchdog_releases_on_sigkill two_receivers
+          serial_source concurrency concurrency_lifecycle client)
+  if(TEST ${t})
+    set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()

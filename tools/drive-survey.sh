@@ -161,7 +161,11 @@ fi
 # Bounded, and non-fatal: a daemon with no receiver attached is still worth
 # surveying with, it just will not have a reference.
 _wbr_gpsd_scanned() {
-    WBR_SOCK="$WBR_GPSD_SOCK" timeout 3 python3 -c '
+    # -I: isolated mode. CPython prepends the CWD to sys.path for -c, so a
+    # socket.py in the directory drive-survey.sh was started from would be
+    # imported and run as the operator -- up to 21 times per survey, since
+    # the cd to $WBR_GSM_DIR happens after this probe loop.
+    WBR_SOCK="$WBR_GPSD_SOCK" timeout 3 python3 -I -c '
 import os, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(1.5)
