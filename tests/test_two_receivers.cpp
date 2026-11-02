@@ -140,6 +140,16 @@ struct Daemon {
             ::waitpid(pid, &st, 0);
             pid = -1;
         }
+        // AND REMOVE THE DIRECTORY. stop() used to kill the process and leave
+        // its mkdtemp'd dir behind, so every run leaked one per daemon: 216
+        // /tmp/wbrgps_two_* directories had accumulated. Done after waitpid so
+        // the daemon has already unlinked its own socket.
+        if (!dir.empty()) {
+            ::unlink(sock.c_str());
+            ::unlink(lock.c_str());
+            ::rmdir(dir.c_str());
+            dir.clear();
+        }
     }
 
     ~Daemon() { stop(); }
