@@ -29,7 +29,7 @@ namespace wbr_gps {
 // tighter of the two is memory, not file descriptors:
 //
 //   * Memory. Each client can hold up to Server::kMaxQueueBytes = 64 KB of
-//     output queue, and the Task 11 systemd unit sets MemoryMax=64M. At
+//     output queue. At
 //     64 KB apiece, 1024 clients is 64 MB of queues alone, so the daemon
 //     would be OOM-killed by its own unit before it ever ran out of file
 //     descriptors. 64 clients caps queue memory at 64 * 64 KB = 4 MB, which
@@ -39,8 +39,13 @@ namespace wbr_gps {
 //
 // The real client count is about four (the Django badge, the GUI, the
 // monitor, a debug shell), so 64 is generous by an order of magnitude.
-// If you change this, check the MemoryMax arithmetic above; if you change
-// MemoryMax in the unit, check this.
+// THE BOUND NO LONGER COMES FROM ANYWHERE EXTERNAL. This used to derive 64
+// from a systemd unit's MemoryMax=64M and tell the reader to keep the two in
+// sync. There is no unit and no cgroup bound any more, so that arithmetic
+// constrains nothing -- a security-relevant limit justified by a deleted
+// control. The number stands on its own terms: 64 clients x 64 KB of queue is
+// 4 MB worst case, against ~4 real consumers. If you raise it, the queue size
+// is the thing to multiply by.
 constexpr size_t  kMaxClients    = 64;
 
 // --- epoll helpers ----------------------------------------------------------

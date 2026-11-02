@@ -29,9 +29,16 @@ fi
 
 cat <<'EOF' >&2
 ================================================================================
- This installs files only. It does NOT start or enable anything: the daemon
- is launched by whichever program needs it (bash SIGINT, ./run_rtsa.sh) and
- dies with it, so the GPSDO stays free the rest of the time.
+ This installs files only and enables NO service: the daemon is launched by
+ whichever program needs it (bash SIGINT, ./run_rtsa.sh) and dies with it, so
+ the GPSDO stays free the rest of the time.
+
+ It is not literally inert, and this banner used to say it was ("It does NOT
+ start or enable anything"). It reloads udev rules and tmpfiles, removes a
+ systemd unit left by an older install, and runs a throwaway daemon for a few
+ seconds to prove the binary works. That daemon is confined to an empty
+ by-id directory so it claims no receiver -- it used to scan the real one as
+ ROOT and take both, handing EBUSY to anything reading the device just then.
 
  WHILE the daemon runs it is the SOLE owner of the GPSDO, and any program
  still opening /dev/ttyACM0 or /dev/gpsdo directly would get EBUSY. The
@@ -108,10 +115,29 @@ if ! id -u "$OPERATOR" >/dev/null 2>&1; then
   echo "No such user: $OPERATOR" >&2
   exit 1
 fi
+# AND THEY MUST BE IN dialout, which only id -u was checking for.
+#
+# udev gives both receivers to group dialout and tmpfiles chowns the runtime
+# directory OPERATOR:dialout, so a non-dialout operator gets a daemon that
+# answers while opening nothing at all. That surfaced only as drive-survey's
+# "answering but has no receiver open after 5s" warning, minutes into a drive,
+# when it is knowable here in one command.
+if ! id -nG "$OPERATOR" 2>/dev/null | tr ' ' '\n' | grep -qx dialout; then
+  echo "$OPERATOR is not in group 'dialout', so wbr-gpsd would start and" >&2
+  echo "never open a receiver. Fix it first:" >&2
+  echo "  sudo usermod -aG dialout $OPERATOR     # then log out and back in" >&2
+  exit 1
+fi
 sed "s|@OPERATOR@|$OPERATOR|" "$HERE/tmpfiles/wbr-gps.conf" > /etc/tmpfiles.d/wbr-gps.conf
 chmod 0644 /etc/tmpfiles.d/wbr-gps.conf
-# --remove so a directory left from a previous install at the old, permissive
-# mode is corrected rather than kept.
+# --create is what corrects a directory left from a previous install at the old,
+# permissive mode -- on an EXISTING directory it adjusts mode and ownership.
+# This comment used to credit --remove with that, which is wrong: --remove acts
+# on D/R/r lines and this conf has a d line, so it is a no-op here. The
+# attribution matters because it invites a dangerous "fix": change d to D and
+# every install would then DELETE the directory contents, which means wiping
+# live holder files and releasing the device mid-drive. Verified that --remove
+# on a d line leaves contents alone.
 systemd-tmpfiles --remove --create /etc/tmpfiles.d/wbr-gps.conf
 echo "    /run/wbr-gps: $(stat -c '%A %U:%G' /run/wbr-gps 2>/dev/null || echo MISSING) (operator: $OPERATOR)"
 
@@ -145,23 +171,57 @@ echo "==> automated smoke checks"
 # documented in the unit's After=systemd-udev-settle.service comment and is
 # retrying with backoff). Bounded at 10s -- comfortably past a couple of
 # RestartSec=2 cycles -- so a genuinely dead unit still fails promptly.
-# Nothing runs by design now, so start a throwaway daemon exactly as a launcher
-# would, prove it works, and stop it. Verifying the install must not leave the
-# device held.
+# Start a throwaway daemon, prove it ANSWERS, and stop it. Three things here
+# were wrong and all three were found by review:
+#
+#   1. It ran as ROOT, because this script requires EUID 0. With no --serial and
+#      no --by-id-dir it scanned /dev/serial/by-id, opened whichever receiver
+#      was attached, took TIOCEXCL on it and parsed NMEA off it as root for up
+#      to 11 s on every install -- reproduced: "another program opening
+#      /dev/gpsdo: [Errno 16] Device or resource busy". On a half-migrated
+#      machine that is exactly the EBUSY this whole design exists to avoid, and
+#      the banner promised nothing would start. It also re-created, briefly,
+#      the root-owned daemon this branch deliberately deleted. It now drops to
+#      $OPERATOR and points at an EMPTY by-id directory, which also makes the
+#      check faithful: the socket ownership it produces is the one the real
+#      launchers produce.
+#
+#   2. It claimed "starts and answers" while only testing [[ -S ]] and kill -0.
+#      gpsd-session.sh documents why that is not enough -- "a stale socket file
+#      left by a hard kill is not a running daemon, so connect rather than
+#      trusting -S" -- and listen_on runs BEFORE any device open, so the old
+#      check passed identically whether a receiver was present, absent or held
+#      by someone else. It now connects and reads a line.
+#
+#   3. No wait after the TERM/KILL pair, so install.sh could return while the
+#      smoke daemon was still shutting down.
 SMOKE_DIR="$(mktemp -d)"
-"$BINARY" --socket "$SMOKE_DIR/s.sock" --lock "$SMOKE_DIR/pid" --group "" \
-    >/dev/null 2>&1 &
+mkdir -p "$SMOKE_DIR/byid"
+chown -R "$OPERATOR" "$SMOKE_DIR"
+runuser -u "$OPERATOR" -- "$BINARY" \
+    --socket "$SMOKE_DIR/s.sock" --lock "$SMOKE_DIR/pid" --group "" \
+    --by-id-dir "$SMOKE_DIR/byid" >/dev/null 2>&1 &
 SMOKE_PID=$!
 active=0
 for _ in $(seq 1 10); do
-  if [[ -S "$SMOKE_DIR/s.sock" ]] && kill -0 "$SMOKE_PID" 2>/dev/null; then
+  if kill -0 "$SMOKE_PID" 2>/dev/null && [[ -S "$SMOKE_DIR/s.sock" ]] && \
+     runuser -u "$OPERATOR" -- python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(sys.argv[1])
+    sys.exit(0 if s.recv(64) else 1)
+except OSError:
+    sys.exit(1)
+' "$SMOKE_DIR/s.sock" 2>/dev/null; then
     active=1
     break
   fi
   sleep 1
 done
 kill -TERM "$SMOKE_PID" 2>/dev/null || true
-sleep 1
+wait "$SMOKE_PID" 2>/dev/null || true
 kill -9 "$SMOKE_PID" 2>/dev/null || true
 rm -rf "$SMOKE_DIR"
 if [[ "$active" -ne 1 ]]; then

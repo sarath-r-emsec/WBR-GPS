@@ -15,6 +15,46 @@
 
 namespace wbr_gps {
 
+// A DELIBERATE, GREPPABLE MARKER THAT THIS BINARY CARRIES A wbr-gpsd CLIENT.
+//
+// tools/gpsd-session.sh's unmigrated-consumer guard needs to answer "would
+// starting the daemon starve this program?" from the binary alone. It used to
+// answer by grepping for /dev/ttyACM and serial/by-id, on the stated reasoning
+// that "a migrated binary has NONE: the client library contains no device code
+// by construction". The second half is true and the first half does not follow
+// -- the CONSUMER's own code is free to mention a device path for reasons that
+// have nothing to do with opening one. Both real consumers do:
+//
+//   phase2_server  1 hit, its own diagnostic: "GPS is served by wbr-gpsd,
+//                  which discovers the receiver itself via /dev/serial/by-id"
+//                  -- the message that says it does NOT open the device
+//   gsm_monitor    2 hits, /dev/serial/by-id and /dev/ttyACM0, unavoidable
+//                  because gps_service.h compiles its standalone backend in
+//                  unconditionally
+//
+// So the guard reported BOTH as unmigrated and refused to start the daemon at
+// all: a silent GPS outage on the supported launcher path, found by review and
+// not by the suite.
+//
+// Device paths cannot answer the question, because "mentions a path" and
+// "opens it" are different facts and the second is not visible statically.
+// This marker answers a question that IS decidable: a build with no wbr-gpsd
+// client has no way to reach the daemon, so claiming the port genuinely does
+// starve it. A build that has one can reach it, and which backend it selects
+// at runtime is the operator's choice, not something the launcher should
+// override by declining to start.
+//
+// Deliberately a string constant rather than a symbol name: `strings` reads
+// symbol tables too, so a symbol would work today and vanish the first time a
+// consumer ships stripped. This lives in .rodata and survives `strip`.
+// client_marker() keeps it referenced so it cannot be dropped as unused.
+extern const char kClientMarker[] = "wbr-gpsd-client-present-v1";
+
+const char* client_marker()
+{
+    return kClientMarker;
+}
+
 namespace {
 
 constexpr int kReconnectMinMs = 250;
@@ -33,10 +73,31 @@ constexpr int64_t kSilenceTimeoutMs = 6000;
 // to blocking with the same timeout applied to send/recv.
 int connect_unix(const std::string& path, int timeout_ms)
 {
+    // REFUSE AN OVER-LONG PATH RATHER THAN TRUNCATING IT.
+    //
+    // snprintf silently cut the path at 107 bytes, so the client connected to
+    // a DIFFERENT path than it was handed, with no error and no log line. The
+    // usual symptom is a confusing ENOENT; the bad one is that the truncated
+    // prefix is a path somebody else may be able to bind, in which case the
+    // client accepts spoofed FIX lines -- lat/lon and gpsdo_locked -- from it.
+    //
+    // Server::listen_on already refuses this, and fill_addr there refuses
+    // rather than truncating, with a test. The client was the half that did
+    // not, which is the wrong way round: the server rejects its own
+    // misconfiguration while the client silently accepts a redirected one.
+    // Long paths are not hypothetical either -- a scratch directory under
+    // /tmp/claude-.../scratchpad already exceeds this.
+    struct sockaddr_un addr {};
+    if (path.size() >= sizeof addr.sun_path) {
+        std::fprintf(stderr,
+                     "[wbr_gps] socket path is %zu bytes, limit is %zu: %s\n",
+                     path.size(), sizeof addr.sun_path - 1, path.c_str());
+        return -1;
+    }
+
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
 
-    struct sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     std::snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path.c_str());
 
@@ -96,6 +157,12 @@ void Client::set_nmea_callback(std::function<void(const std::string&)> cb)
 
 bool Client::start(const std::string& sock_path, bool want_nmea)
 {
+    // Keeps kClientMarker referenced from code that is certainly retained, so
+    // --gc-sections cannot drop the marker the launcher's guard greps for.
+    // A plain (void)kClientMarker would be elided; volatile may not be.
+    static const char* volatile keep_marker = kClientMarker;
+    (void)keep_marker;
+
     if (running_.load()) return true;
     sock_path_ = sock_path;
     want_nmea_ = want_nmea;

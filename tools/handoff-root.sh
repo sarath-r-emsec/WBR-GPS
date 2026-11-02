@@ -8,8 +8,11 @@
 # It does these things, in order:
 #
 #   1. Runs install.sh. That script builds nothing itself -- it installs
-#      the already-built binary, udev rules and systemd unit, enables and
-#      RESTARTS the service, and prints its own detailed warning about the
+#      the already-built binary, the udev rules and the tmpfiles conf, and
+#      REMOVES a systemd unit left by an older install. It enables and starts
+#      no service; this header used to say it installed a unit and restarted
+#      the service, which its own step-1 summary below already contradicted.
+#      install.sh prints its own detailed warning about the
 #      visible behaviour change the moment it runs (the GPSDO becomes
 #      single-owned; any not-yet-migrated program that still opens it
 #      directly starts failing with EBUSY; /dev/hidraw* for vendor 1dd2
@@ -145,7 +148,14 @@ echo
 #   ctest --test-dir build -R watchdog_restarts
 #       a daemon killed with -9 is restarted while a holder still needs it
 #   ctest --test-dir build -R watchdog_releases_on_sigkill
-#       a LAUNCHER killed with -9 releases the daemon and the device
+#       a LAUNCHER killed with -9 releases the daemon. (It asserts the daemon
+#       process is gone, NOT that the device was released -- this line used to
+#       claim both.)
+#   ctest --test-dir build -R two_launchers
+#       a second launcher joining is really registered, and the daemon
+#       survives the first one leaving and dies with the last
+#   ctest --test-dir build -R consumer_guard
+#       the unmigrated-consumer guard, against real compiled binaries
 #   ctest --test-dir build -R two_receivers
 #       selection, handover and attribution across both receivers
 #   ctest --test-dir build

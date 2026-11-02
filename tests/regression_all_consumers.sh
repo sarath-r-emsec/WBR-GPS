@@ -18,10 +18,15 @@
 #
 # --- two modes, chosen automatically -----------------------------------
 #
-#   PROD         wbr-gpsd is already installed and active via systemd --
-#                i.e. tools/handoff-root.sh has already been run. Talks to
-#                the real production socket (/run/wbr-gps/gpsd.sock) and
-#                does not touch the daemon at all.
+#   PROD         a wbr-gpsd is already running and answering on the real
+#                socket (/run/wbr-gps/gpsd.sock) because a launcher started
+#                it. Talks to that socket and does not touch the daemon at
+#                all. (This used to say "installed and active via systemd";
+#                there is no unit and install.sh removes any leftover.)
+#
+#                Note what PROD does NOT cover: the single-owner sampling
+#                watches one device, and in this mode the daemon holds BOTH,
+#                so G1 is only half-checked here.
 #   SELF-HOSTED  no root has run install.sh yet (true of the sandbox this
 #                was developed in: sudo prompts for a password there and
 #                would hang the session). This script must still be
@@ -185,7 +190,18 @@ else
         fail "$DAEMON_BIN not built -- cmake --build $WBR_GPS_DIR/build first"
         exit 1
     fi
-    "$DAEMON_BIN" --socket "$SOCK" --serial "$DEV" \
+    # NO --serial. It pins the PRIMARY and disables the fallback entirely
+    # (main.cpp only services the fallback when serial_path is empty), and
+    # $DEV resolves to /dev/gpsdo -- the Leo Bodnar. So this script pinned the
+    # GPSDO as the only receiver, left the u-blox survey receiver unopened, and
+    # then asserted that every consumer reports a fix. The GPSDO usually has no
+    # sky indoors, so the headline assertion failed BY CONSTRUCTION on healthy
+    # hardware: review ran it and got "not every consumer reported a fix",
+    # while the same daemon without --serial reported has_fix:true, 5 sats,
+    # hdop 2.84 from the u-blox. The script was simply never updated for the
+    # two-receiver design. Letting it auto-discover is also what the launchers
+    # do, so this now tests the real configuration.
+    "$DAEMON_BIN" --socket "$SOCK" \
         --lock "$TMPDIR/wbr-gpsd.pid" --group "" \
         >"$TMPDIR/daemon.log" 2>&1 &
     DAEMON_PID=$!

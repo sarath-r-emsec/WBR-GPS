@@ -48,7 +48,7 @@ client and talks to the daemon over the socket when one is running.
 
 ```bash
 cmake -S . -B build && cmake --build build -j$(nproc)
-ctest --test-dir build            # expect 15/15
+ctest --test-dir build            # expect 23/23
 ```
 
 ### 2. Try it without installing anything
@@ -62,17 +62,20 @@ D=$(mktemp -d)
 kill %1
 ```
 
-Do **not** pass `--serial`. With no path given the daemon finds the receiver
-itself by scanning `/dev/serial/by-id` for a Leo Bodnar, so the port number
-does not matter. Passing `--serial` disables that.
+Do **not** pass `--serial`. With no path given the daemon scans
+`/dev/serial/by-id` for **both** receivers -- the u-blox into the primary slot,
+the Leo Bodnar GPSDO into the fallback -- so port numbers do not matter.
+`--serial` pins the primary **and disables the fallback entirely**, which is
+rarely what you want: on this bench it leaves the daemon serving the GPSDO,
+which usually has no sky, while the survey receiver that does is never opened.
 
-### 3. Install as a service
+### 3. Install
 
 ```bash
 sudo ./install.sh
 ```
 
-That is the whole install. It puts four files in place:
+That is the whole install. It puts three files in place:
 
 | path | purpose |
 |------|---------|
@@ -97,11 +100,13 @@ clobbering. It is gone, and `install.sh` removes one left by a previous
 install. An always-on deployment is a different decision and should be made
 deliberately rather than by enabling a unit that happened to be lying on disk.
 
-```bash
-sudo systemctl enable --now wbr-gpsd
-```
-
-Do that only once every consumer on that machine reads GPS from the daemon.
+There is nothing to enable. `install.sh` removes a unit left by an older
+install, and an earlier version of this very section printed a
+`sudo systemctl enable --now wbr-gpsd` block here, directly below the sentence
+saying the unit was gone -- a command that now fails. If you genuinely want an
+always-on daemon, that is a deliberate decision and needs a unit written for
+it, with the consequence understood: it holds the GPSDO whether or not anything
+needs it, so anything still opening `/dev/ttyACM0` directly gets `EBUSY`.
 
 **Whoever runs the programs must be in the `dialout` group** (`id -nG`). The
 udev rule sets the device `0660 root:dialout`; an account outside that group
@@ -113,23 +118,26 @@ cannot open GPS at all.
 > must go live together. Merging a consumer change *early* is harmless; it just
 > starts using the daemon once one exists.
 
-To also run the destructive failure proofs (crash-restart, and clean
-stop/start against the live daemon), use `sudo ./tools/handoff-root.sh`
-instead. It prints a warning banner and waits — answer `y`; pressing Enter
-defaults to No and does nothing.
+`sudo ./tools/handoff-root.sh` runs the same install plus the root-only
+checks around it. It prints a banner and waits — answer `y`; pressing Enter
+defaults to No and does nothing. It is **not** destructive any more: the steps
+that stopped and restarted a live service went with the systemd unit, and the
+script says so itself.
 
 ### 4. Verify
 
 ```bash
-systemctl is-active wbr-gpsd            # active
 tools/gpsq                              # HELLO, then a FIX with real lat/lon
 ls -l /dev/gpsdo                        # -> ttyACM0
 udevadm info -q property -n /dev/gpsdo | grep ID_MM_DEVICE_IGNORE
 ```
 
-To confirm the daemon is the sole owner, **do not use `lsof` as a normal
-user** — the daemon runs as root, so `lsof` reports zero openers, which looks
-identical to "nobody has it". Ask the kernel instead:
+To confirm the daemon is the sole owner, **do not rely on `lsof`** — it
+reports only processes you can see, and a daemon started by another launcher
+session may not be among them, which looks identical to "nobody has it". (An
+earlier version of this paragraph said the reason was that the daemon runs as
+root. It does not: there is no privilege-changing code in it, and it runs as
+the operator.) Ask the kernel instead:
 
 ```bash
 python3 -c "import os; os.open('/dev/gpsdo', os.O_RDWR|os.O_NOCTTY)"
@@ -144,9 +152,15 @@ python3 -c "import os; os.open('/dev/gpsdo', os.O_RDWR|os.O_NOCTTY)"
 ./tests/regression_all_consumers.sh     # expect ALL CHECKS PASSED
 ```
 
-Runs every real consumer concurrently for 60 s and asserts one device owner,
+Runs four consumers concurrently for 60 s and asserts one device owner,
 zero torn NMEA sentences, zero `SerialException`, a stable badge, and a
 consistent position across consumers.
+
+Read its scope before trusting it: two of the four are stand-ins (a `get_once`
+probe for `gsm_monitor`, and `phase2_server --mock`), it covers four of the six
+consumer builds, it never exercises the WBR-GPS-absent build, and its
+single-owner sampling watches one device even though the daemon holds two. It
+is also not a ctest entry, so nothing runs it automatically.
 
 ## Using it from your program
 
@@ -205,7 +219,10 @@ actually connected to the daemon right now". Without it a program will happily
 report a position from a daemon that died ten minutes ago.
 
 **And never add a fallback that opens the device.** That is the bug this
-removes. `tests/check_no_device_access.sh` fails the build if anyone does.
+removes. `tests/check_no_device_access.sh` fails **the test suite** if anyone
+does -- it is a ctest entry, not a build step, and it inspects three WBR-GPS
+files only. It cannot see consumer code, which is who that sentence is
+addressed to; the launcher's consumer guard is what covers them at runtime.
 
 ### If your project builds with `-ffast-math`
 
@@ -228,7 +245,7 @@ way leaves your own targets' optimisation untouched.
 | **G2** | No client can block another — each has its own bounded queue |
 | **G3** | No client can block the daemon — it never blocks on a write |
 | **G4** | Unavailability is reported explicitly, never guessed |
-| **G5** | No client has any fallback that opens the device; enforced at build time |
+| **G5** | No client has any fallback that opens the device; checked by `ctest` for this repo's own files, and by the launcher's consumer guard for consumers |
 
 ## Wire protocol
 
@@ -237,11 +254,17 @@ Readable with any tool.
 
 ```
 {"class":"HELLO","proto":1,"daemon":"wbr-gpsd/1.0"}
-{"class":"FIX","seq":548,"device_present":true,"serial_ok":true,"hid_ok":true,
- "gpsdo_locked":true,"has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
- "lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
- "time_utc":"090859.50","fix_age_ms":772}
-{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0}
+{"class":"FIX","seq":548,"device_present":true,"ext_ref_present":true,
+ "serial_ok":true,"hid_ok":true,"gpsdo_locked":true,"has_fix":true,
+ "fix_quality":1,"satellites":5,"hdop":1.39,"lat":13.0028535,"lon":77.6798595,
+ "alt_m":914.90,"speed_kph":0.000,"time_utc":"090859.50","fix_age_ms":772,
+ "fix_mono_ms":174778163,"position_source":"u-blox",
+ "fix":{"lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
+        "hdop":1.39,"satellites":5,"quality":1,"age_ms":772,"source":"u-blox"},
+ "last_known":{"lat":13.0028535,"lon":77.6798595,"alt_m":914.90,
+               "speed_kph":0.000,"age_ms":772,"source":"u-blox"}}
+{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0,
+ "source":"u-blox"}
 ```
 
 Requests are `{"op":"get"}` or `{"op":"watch","nmea":true}`. The `dropped`
@@ -281,10 +304,13 @@ where programs run as someone other than the installing user.
 
 **No CI.** The test suite is real, but nothing runs it automatically.
 
-**`systemd-analyze security` scores 7.5/10.** No `CapabilityBoundingSet`,
-`SystemCallFilter`, or `PrivateUsers`. Running as root is justified in the unit
-file's comments, but the hardening could go further — carefully, since the
-daemon needs `ioctl(TIOCEXCL)` and raw HID reads.
+**No sandboxing.** There is no unit, so there is no
+`CapabilityBoundingSet`, `SystemCallFilter` or `PrivateUsers` either, and this
+paragraph used to quote a `systemd-analyze security` score and justify "running
+as root" by pointing at the unit file's comments -- a file that no longer
+exists, for a thing the daemon never does. It runs as the operator. Hardening
+would have to come from the launcher side, and carefully, since the daemon
+needs `ioctl(TIOCEXCL)` and raw HID reads.
 
 ## Reference
 

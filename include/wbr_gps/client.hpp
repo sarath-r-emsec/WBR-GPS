@@ -67,4 +67,10 @@ private:
 Snapshot get_once(const std::string& sock_path = kDefaultSocketPath,
                   int timeout_ms = 500);
 
+// The .rodata token tools/gpsd-session.sh greps for to decide whether a
+// consumer binary can reach the daemon at all. Linking this library puts it in
+// your binary; you do not need to call this. See src/client.cpp for why that
+// decision cannot be made from device paths.
+const char* client_marker();
+
 } // namespace wbr_gps
