@@ -145,8 +145,27 @@ if [[ -e /dev/gpsdo ]]; then
     DEV="$(readlink -f /dev/gpsdo)"
     note "using udev symlink /dev/gpsdo -> $DEV"
 else
-    DEV="/dev/ttyACM0"
-    note "/dev/gpsdo not present (udev rules not installed yet) -- using $DEV directly"
+    # NOT a hardcoded /dev/ttyACM0. The node number is whatever enumeration
+    # order the kernel happened to assign -- on a rig with two USB serial
+    # devices the LBE-1421 comes up as ttyACM1 -- so hardcoding ACM0 made this
+    # script abort with "is the Leo Bodnar plugged in?" while it was plugged in
+    # and locked. Ask by-id, which names the device instead of its slot.
+    DEV=""
+    _nmatch=0
+    for _cand in /dev/serial/by-id/*LBE-1421*; do
+        [[ -e "$_cand" ]] || continue
+        _nmatch=$((_nmatch + 1))
+        [[ -z "$DEV" ]] && DEV="$(readlink -f "$_cand")"
+    done
+    if [[ "$_nmatch" -gt 1 ]]; then
+        note "WARNING: $_nmatch LBE-1421 entries in by-id; using $DEV"
+    fi
+    if [[ -n "$DEV" ]]; then
+        note "/dev/gpsdo not present (udev rules not installed yet) -- by-id gives $DEV"
+    else
+        DEV="/dev/ttyACM0"
+        note "neither /dev/gpsdo nor a by-id entry -- falling back to $DEV"
+    fi
 fi
 if [[ ! -e "$DEV" ]]; then
     fail "device $DEV does not exist -- is the Leo Bodnar plugged in?"
@@ -192,7 +211,8 @@ else
     fi
     # NO --serial. It pins the PRIMARY and disables the fallback entirely
     # (main.cpp only services the fallback when serial_path is empty), and
-    # $DEV resolves to /dev/gpsdo -- the Leo Bodnar. So this script pinned the
+    # $DEV resolves to the Leo Bodnar (via /dev/gpsdo when udev has run, else
+    # via by-id). So this script pinned the
     # GPSDO as the only receiver, left the u-blox survey receiver unopened, and
     # then asserted that every consumer reports a fix. The GPSDO usually has no
     # sky indoors, so the headline assertion failed BY CONSTRUCTION on healthy
