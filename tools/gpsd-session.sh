@@ -161,7 +161,37 @@ PY
 # a symbol name -- `strings` reads symbol tables, so a symbol would work until
 # the first consumer shipped stripped.
 # Must match kClientMarker in src/client.cpp exactly.
-_WBR_GPSD_CLIENT_MARKER="wbr-gpsd-client-present-v1"
+readonly _WBR_GPSD_CLIENT_MARKER="wbr-gpsd-client-present-v1"
+
+# WHY THERE IS NO SECOND, LOOSER SIGNAL.
+#
+# A consumer built against a WBR-GPS older than the commit that introduced the
+# marker talks to the daemon perfectly well and carries no marker, so this
+# function reports it as unmigrated and the launcher declines to start the
+# daemon. That costs a rebuild of the consumer, and the obvious fix is to
+# accept some second string as evidence that a client is present.
+#
+# That was tried, with kDefaultSocketPath ("/run/wbr-gps/gpsd.sock"), and it
+# was wrong. Two measurements killed it:
+#
+#   * client.cpp never references that constant. It is a DEFAULT ARGUMENT in
+#     client.hpp, materialised at the CALL SITE, so it appears in no built
+#     libwbr_gps_core.a at all -- it is not a property of linking the client,
+#     and a consumer that always passes an explicit path never carries it.
+#   * it is documentation-shaped, so anything may contain it. WBR-SA already
+#     prints it verbatim in phase2_server's --help text. Review built a
+#     standalone binary carrying that same help line, with no client, opening
+#     /dev/ttyACM0 itself -- and the widened guard called it MIGRATED. The
+#     daemon would then have taken its port with TIOCEXCL: exactly the
+#     starvation this function exists to prevent.
+#
+# The marker is a deliberate nonce that only client.cpp holds. The rebuild it
+# costs is a usability complaint; failing open is a correctness one. A guard
+# that occasionally asks for a rebuild is worth more than one that can be
+# defeated by a line of help text. If the rebuild ever becomes genuinely
+# unacceptable the answer is an EXPLICIT operator assertion -- an allowlist, or
+# a stamp installed beside the binary -- never a string whose meaning the guard
+# has to guess.
 
 _wbr_gpsd_unmigrated_consumers() {
     local b out="" missing=""
@@ -219,7 +249,16 @@ _wbr_gpsd_unmigrated_consumers() {
 
         # No client, so the daemon is unreachable from it. Does it open a
         # device itself? Then taking the port really would starve it.
-        if strings "$b" 2>/dev/null | grep -qE "/dev/ttyACM|serial/by-id"; then
+        #
+        # /dev/gpsdo belongs in this list and was missing: it is THIS project's
+        # own kDefaultSerialPath (gps_types.hpp) and the symlink install.sh's
+        # udev rule creates, so it is the likeliest path a consumer names.
+        # Review measured the consequence -- a standalone consumer whose only
+        # device reference was /dev/gpsdo scored zero hits here and was never
+        # reported, under the old marker-only guard too. serial/by-path is the
+        # same omission one level down.
+        if strings "$b" 2>/dev/null \
+             | grep -qE "/dev/ttyACM|/dev/gpsdo|serial/by-id|serial/by-path"; then
             out+="${out:+, }${b##*/}"
         fi
     done

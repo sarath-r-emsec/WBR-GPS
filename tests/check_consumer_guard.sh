@@ -52,6 +52,33 @@ int main() {
 }
 EOF
 
+# THE FAIL-OPEN THIS GUARD MUST NOT HAVE.
+#
+# A standalone consumer that merely DOCUMENTS the daemon's socket path. The
+# line below is copied verbatim from WBR-SA's phase2_server --help text, so it
+# is not a contrived string. A guard that accepted the socket path as evidence
+# of a client called this migrated, started the daemon, and let it take the
+# port this binary opens itself. Pinned here so that widening cannot come back
+# unnoticed.
+cat > "$T/socket_in_help.cpp" <<'EOF'
+#include <cstdio>
+int main() {
+    std::printf("  --gps-socket PATH  wbr-gpsd socket path "
+                "(default /run/wbr-gps/gpsd.sock)\n");
+    std::printf("opening /dev/ttyACM0 directly\n");
+    return 0;
+}
+EOF
+
+# Standalone, and the only device it names is /dev/gpsdo -- this project's own
+# kDefaultSerialPath and the udev symlink install.sh creates. The device test
+# used to match only /dev/ttyACM and serial/by-id, so this shape escaped
+# entirely and the daemon would have starved it.
+cat > "$T/gpsdo_only.cpp" <<'EOF'
+#include <cstdio>
+int main() { std::printf("opening /dev/gpsdo\n"); return 0; }
+EOF
+
 # No client at all, and it opens the device: genuinely unmigrated.
 cat > "$T/unmigrated.cpp" <<'EOF'
 #include <cstdio>
@@ -64,7 +91,7 @@ cat > "$T/unrelated.cpp" <<'EOF'
 int main() { std::printf("nothing to do with GPS\n"); return 0; }
 EOF
 
-for n in migrated migrated_mentions_device unmigrated unrelated; do
+for n in migrated migrated_mentions_device socket_in_help gpsdo_only unmigrated unrelated; do
     if ! "$CXX" -std=c++17 -I"$REPO/include" "$T/$n.cpp" \
             "$LIB" -lpthread -o "$T/$n" 2>"$T/$n.err"; then
         echo "SKIP: could not build $n (no compiler, or library not built)" >&2
@@ -92,6 +119,22 @@ else
     ok "unmigrated: reported, as it must be"
 fi
 
+echo "==> a standalone consumer that only DOCUMENTS the socket path MUST be reported"
+out="$(_wbr_gpsd_unmigrated_consumers "$T/socket_in_help")"
+if [[ "$out" != *socket_in_help* ]]; then
+    fail "a help-text mention of the socket path was accepted as a client: [$out] -- the guard fails OPEN"
+else
+    ok "socket_in_help: reported, as it must be"
+fi
+
+echo "==> a standalone consumer naming only /dev/gpsdo MUST be reported"
+out="$(_wbr_gpsd_unmigrated_consumers "$T/gpsdo_only")"
+if [[ "$out" != *gpsdo_only* ]]; then
+    fail "/dev/gpsdo is not matched by the device test: [$out] -- the guard fails OPEN"
+else
+    ok "gpsdo_only: reported, as it must be"
+fi
+
 echo "==> an unrelated binary is not reported"
 out="$(_wbr_gpsd_unmigrated_consumers "$T/unrelated")"
 if [[ -n "$out" ]]; then fail "unrelated binary reported: [$out]"; else ok "unrelated: clear"; fi
@@ -110,7 +153,11 @@ fi
 mkdir -p "$T/stringsonly"
 if command -v strings >/dev/null 2>&1; then
     ln -sf "$(command -v strings)" "$T/stringsonly/strings"
-    out="$(PATH="$T/stringsonly" _wbr_gpsd_unmigrated_consumers "$T/unmigrated")"
+    # A MIGRATED binary, deliberately: an unmigrated one is reported by the
+    # normal scan anyway, so a non-empty answer would prove nothing about the
+    # fail-closed branch. Only a migrated binary distinguishes "fell back to
+    # reporting everything" from "scanned and found a device path".
+    out="$(PATH="$T/stringsonly" _wbr_gpsd_unmigrated_consumers "$T/migrated")"
     if [[ -z "$out" ]]; then
         fail "with strings but no grep the guard came back EMPTY -- fails open"
     else
