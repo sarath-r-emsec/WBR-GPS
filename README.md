@@ -28,10 +28,18 @@ owner — which is what this daemon is.
 
 ## Install
 
-WBR-GPS is an **optional** dependency of the consumers. WBR-SA and WBR-GSM
-build and run with or without it: their CMake looks for a sibling checkout and,
-finding none, compiles their own GPS readers instead and behaves as it did
-before this daemon existed. Nothing has to be installed in lockstep.
+WBR-GPS is an **optional** dependency of WBR-GSM and a **required** one of
+WBR-SA. They are not the same, and an earlier version of this section said
+they were.
+
+WBR-GSM builds and runs with or without it: its CMake looks for a sibling
+checkout and, finding none, compiles its own GPS reader instead and behaves as
+it did before this daemon existed.
+
+WBR-SA has no such fallback. `CMakeLists.txt` stops with an explicit
+`FATAL_ERROR` when there is no sibling checkout, and `include/web_server.hpp`
+includes `wbr_gps/client.hpp` and holds a `wbr_gps::Client` member
+unconditionally -- there is no `#ifdef HAVE_WBR_GPS` anywhere in WBR-SA.
 
 To get the daemon, check this repo out beside them:
 
@@ -184,8 +192,9 @@ else()
 endif()
 ```
 
-Then guard the call sites with `#ifdef HAVE_WBR_GPS`. WBR-SA and WBR-GSM both
-do exactly this; copy from whichever is closer to your case.
+Then guard the call sites with `#ifdef HAVE_WBR_GPS`. WBR-GSM does exactly
+this; copy from there. WBR-SA does **not** -- it requires WBR-GPS
+unconditionally and has no `#ifdef` to copy.
 
 ```cpp
 #include "wbr_gps/client.hpp"
