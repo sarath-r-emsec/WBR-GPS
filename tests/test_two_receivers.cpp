@@ -123,6 +123,11 @@ struct Daemon {
                     "--lock",       lock.c_str(),
                     "--group",      "",
                     "--by-id-dir",  by_id_dir.c_str(),
+                    // --hid is NOT optional here. With it absent main() falls
+                    // back to auto-discovery and opens the rig's real
+                    // /dev/hidraw0, so the test's result depended on what was
+                    // plugged in.
+                    "--hid",        "/dev/null",
                     "--stale-ms",   stale_ms,
                     (char*)nullptr);
             _exit(127);

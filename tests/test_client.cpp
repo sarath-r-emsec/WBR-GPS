@@ -37,10 +37,13 @@ struct Daemon {
 
         pid = fork();
         if (pid == 0) {
+            // --hid /dev/null: --serial alone still leaves main() free to
+            // auto-discover a hidraw node and open the rig's real receiver.
             execl(WBR_GPSD_PATH, "wbr-gpsd",
                   "--socket", sock.c_str(),
                   "--lock",   lock.c_str(),
                   "--serial", serial_path.c_str(),
+                  "--hid",    "/dev/null",
                   "--group",  "",
                   (char*)nullptr);
             _exit(127);
@@ -197,7 +200,8 @@ static void test_client_reconnects_after_daemon_restart()
     if (d2.pid == 0) {
         execl(WBR_GPSD_PATH, "wbr-gpsd",
               "--socket", sock.c_str(), "--lock", (dir + "/pid").c_str(),
-              "--serial", pty.slave_path.c_str(), "--group", "", (char*)nullptr);
+              "--serial", pty.slave_path.c_str(), "--hid", "/dev/null",
+              "--group", "", (char*)nullptr);
         _exit(127);
     }
     usleep(2500000);   // client backoff plus daemon startup
@@ -490,7 +494,8 @@ static void test_nmea_callback_latch_survives_reconnect()
     if (d2.pid == 0) {
         execl(WBR_GPSD_PATH, "wbr-gpsd",
               "--socket", sock.c_str(), "--lock", (dir + "/pid").c_str(),
-              "--serial", pty.slave_path.c_str(), "--group", "", (char*)nullptr);
+              "--serial", pty.slave_path.c_str(), "--hid", "/dev/null",
+              "--group", "", (char*)nullptr);
         _exit(127);
     }
     usleep(2500000);   // client backoff plus daemon startup

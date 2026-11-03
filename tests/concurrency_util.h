@@ -127,8 +127,11 @@ struct Daemon {
     {
         pid = ::fork();
         if (pid == 0) {
+            // --hid /dev/null: --serial alone still leaves main() free to
+            // auto-discover a hidraw node and open the rig's real receiver.
             ::execl(WBR_GPSD_PATH, "wbr-gpsd", "--socket", sock.c_str(),
                     "--lock", lock.c_str(), "--serial", serial_path.c_str(),
+                    "--hid", "/dev/null",
                     "--group", "", (char*)nullptr);
             _exit(127);
         }

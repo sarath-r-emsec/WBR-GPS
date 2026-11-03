@@ -147,6 +147,7 @@ static void S14_second_daemon_refuses_to_start()
     if (second == 0) {
         ::execl(WBR_GPSD_PATH, "wbr-gpsd", "--socket", d.sock.c_str(),
                 "--lock", d.lock.c_str(), "--serial", pty.slave_path.c_str(),
+                "--hid", "/dev/null",
                 "--group", "", (char*)nullptr);
         _exit(127);
     }

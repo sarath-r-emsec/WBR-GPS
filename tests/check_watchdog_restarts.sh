@@ -21,16 +21,23 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 [[ -x "$BIN" ]] || fail "no daemon binary at $BIN"
 
 export WBR_GPSD_SOCK="$T/gpsd.sock"
-# _wbr_gpsd_binary() prefers /usr/local/bin; point it at the build under test.
-mkdir -p "$T/bin" && ln -sf "$BIN" "$T/bin/wbr-gpsd"
-export PATH="$T/bin:$PATH"
+# No PATH games: _wbr_gpsd_binary() never consults PATH (it tests an absolute
+# path, then paths relative to the repo), so a symlink in a private bin dir did
+# nothing. The override below is what actually selects the binary.
 
 # shellcheck source=/dev/null
 source "$REPO/tools/gpsd-session.sh"
+# shellcheck source=/dev/null
+source "$REPO/tests/no_real_device.sh"
 
 # The sourced helper prefers /usr/local/bin/wbr-gpsd; override so the test
 # supervises the binary it was handed rather than whatever is installed.
-_wbr_gpsd_binary() { echo "$BIN"; }
+#
+# Routed through the isolation wrapper, because gpsd-session.sh starts the
+# daemon with NO device arguments: without this the daemon claims whatever
+# receiver is plugged into the machine, exclusively, for the whole test.
+ISO=$(wbr_gpsd_isolated_daemon "$BIN" "$T") || fail "no isolated daemon wrapper"
+_wbr_gpsd_binary() { echo "$ISO"; }
 
 wbr_gpsd_session_start
 _wbr_gpsd_answering || fail "daemon did not come up"

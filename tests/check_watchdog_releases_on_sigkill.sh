@@ -37,11 +37,17 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # A launcher: registers a holder through the real session script, then sits
 # there. setsid so it is not in this script's process group -- killing it must
 # be the ONLY thing that ends it.
+# shellcheck source=/dev/null
+source "$REPO/tests/no_real_device.sh"
+# gpsd-session.sh starts the daemon with no device arguments, so without this
+# wrapper the test would seize the rig's real receiver with TIOCEXCL.
+ISO=$(wbr_gpsd_isolated_daemon "$BIN" "$T") || fail "no isolated daemon wrapper"
+
 cat > "$T/launcher.sh" <<EOF
 #!/bin/bash
 export WBR_GPSD_SOCK="$T/gpsd.sock"
 source "$REPO/tools/gpsd-session.sh"
-_wbr_gpsd_binary() { echo "$BIN"; }
+_wbr_gpsd_binary() { echo "$ISO"; }
 wbr_gpsd_session_start
 echo \$\$ > "$T/launcher.pid"
 sleep 600
