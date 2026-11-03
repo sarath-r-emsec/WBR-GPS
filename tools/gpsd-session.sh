@@ -194,46 +194,41 @@ readonly _WBR_GPSD_CLIENT_MARKER="wbr-gpsd-client-present-v1"
 # has to guess.
 
 _wbr_gpsd_unmigrated_consumers() {
-    local b out="" missing=""
+    local b out="" _s
 
-    # WITHOUT `strings` OR `grep` THIS GUARD FAILS OPEN, so refuse rather than
-    # guess.
+    # THERE IS NO PIPELINE IN HERE, AND THAT IS THE WHOLE POINT.
     #
-    # The comment above reasons about false POSITIVES -- an unrelated binary
-    # that happens to embed a tty path only declines to start the daemon, and
-    # everything keeps working as it did. But the guard failing the other way
-    # is not symmetric: with no `strings` every scan comes back empty, which
-    # reads as "everything is migrated", so the daemon claims the port and
-    # starves a consumer that still opens the device directly. That is the
-    # exact breakage this function exists to prevent. binutils is absent from
-    # plenty of minimal images.
+    # Both tests below used to be `strings "$b" | grep -q ...`, and that was a
+    # FAIL-OPEN on every real launcher. grep -q exits the instant it matches
+    # and closes the pipe; strings is then killed by SIGPIPE; and under
+    # `set -o pipefail` the pipeline reports 141, so the branch never fires and
+    # the consumer is silently treated as migrated. The daemon then starts on
+    # top of a binary that opens the tty itself and starves it -- exactly what
+    # this function exists to prevent. drive-survey.sh, handoff-root.sh,
+    # run_rtsa.sh and SIGINT all set pipefail, so it was live, not theoretical.
     #
-    # `grep` is checked for the same reason and it is not paranoia: inside a
-    # pipeline a missing grep exits 127, the `if` reads false, and the consumer
-    # is silently reported as migrated. Review found that hole still open after
-    # the `strings` half was closed -- the same bug one layer down. Checking
-    # both up front is also what lets the loop below pipe into grep without
-    # having to distinguish "no match" from "no grep".
+    # Measured on the installed 942 KB gsm_monitor: pipefail off -> reported,
+    # pipefail on -> clear.
     #
-    # Reporting every caller as unmigrated keeps the failure in the safe
-    # direction: no daemon, and every program behaves as it did before
-    # wbr-gpsd existed.
+    # It hid from this suite for a structural reason worth remembering. SIGPIPE
+    # needs the producer to still be writing when the consumer leaves, and
+    # every fixture in check_consumer_guard.sh is ~16 KB, so strings finishes
+    # before grep exits and the bug cannot reproduce. Only a binary large
+    # enough to still be streaming shows it. There is now a padded fixture for
+    # exactly that.
     #
-    # Note the basenames below use ${b##*/} rather than basename(1): basename
-    # is an external command, so it is missing in exactly the situation this
-    # branch exists for. With PATH emptied, the fail-closed path called
-    # basename, got nothing, and produced an EMPTY result -- which reads as
-    # "everything is migrated" and fails open after all. The new guard test
-    # caught that immediately.
-    command -v strings >/dev/null 2>&1 || missing="strings"
-    command -v grep    >/dev/null 2>&1 || missing="${missing:+$missing and }grep"
-    if [[ -n "$missing" ]]; then
+    # Matching in the shell removes the pipeline, the signal, and the grep
+    # dependency in one go. strings(1) is the only external tool left.
+    if ! command -v strings >/dev/null 2>&1; then
+        # FAIL CLOSED: without strings nothing can be verified, so report
+        # every candidate rather than coming back empty -- an empty answer
+        # reads as "everything is migrated" and starts the daemon.
         for b in "$@"; do
             [[ -n "$b" && -x "$b" ]] || continue
             out+="${out:+, }${b##*/}"
         done
         if [[ -n "$out" ]]; then
-            echo "$out (cannot verify: $missing not installed)"
+            echo "$out (cannot verify: strings not installed)"
         fi
         return 0
     fi
@@ -241,11 +236,17 @@ _wbr_gpsd_unmigrated_consumers() {
     for b in "$@"; do
         [[ -n "$b" && -x "$b" ]] || continue
 
-        # Has a client -> can reach the daemon -> its backend choice at runtime
-        # is the operator's, not ours to pre-empt.
-        if strings "$b" 2>/dev/null | grep -qF "$_WBR_GPSD_CLIENT_MARKER"; then
+        _s="$(strings "$b" 2>/dev/null)"
+        if [[ -z "$_s" ]]; then
+            # An executable that yields no strings at all cannot be checked,
+            # so assume the worst rather than starting a daemon over it.
+            out+="${out:+, }${b##*/}"
             continue
         fi
+
+        # Has a client -> can reach the daemon -> its backend choice at runtime
+        # is the operator's, not ours to pre-empt.
+        [[ "$_s" == *"$_WBR_GPSD_CLIENT_MARKER"* ]] && continue
 
         # No client, so the daemon is unreachable from it. Does it open a
         # device itself? Then taking the port really would starve it.
@@ -253,12 +254,11 @@ _wbr_gpsd_unmigrated_consumers() {
         # /dev/gpsdo belongs in this list and was missing: it is THIS project's
         # own kDefaultSerialPath (gps_types.hpp) and the symlink install.sh's
         # udev rule creates, so it is the likeliest path a consumer names.
-        # Review measured the consequence -- a standalone consumer whose only
-        # device reference was /dev/gpsdo scored zero hits here and was never
-        # reported, under the old marker-only guard too. serial/by-path is the
-        # same omission one level down.
-        if strings "$b" 2>/dev/null \
-             | grep -qE "/dev/ttyACM|/dev/gpsdo|serial/by-id|serial/by-path"; then
+        # Review measured a standalone consumer whose only device reference was
+        # /dev/gpsdo escaping the test entirely. serial/by-path is the same
+        # omission one level down.
+        if [[ "$_s" == *"/dev/ttyACM"*  || "$_s" == *"/dev/gpsdo"*     || \
+              "$_s" == *"serial/by-id"* || "$_s" == *"serial/by-path"* ]]; then
             out+="${out:+, }${b##*/}"
         fi
     done

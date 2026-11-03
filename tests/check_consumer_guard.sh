@@ -139,29 +139,62 @@ echo "==> an unrelated binary is not reported"
 out="$(_wbr_gpsd_unmigrated_consumers "$T/unrelated")"
 if [[ -n "$out" ]]; then fail "unrelated binary reported: [$out]"; else ok "unrelated: clear"; fi
 
+# THE SIZE-DEPENDENT FAIL-OPEN. Every other fixture here is ~16 KB, which is
+# precisely why the suite could not see it: SIGPIPE needs the producer to still
+# be writing when the consumer leaves, and strings(1) finishes a small binary
+# before a matching grep -q can exit. A real consumer does not. Padding an
+# unmigrated binary past that threshold is the only fixture that reproduces it.
+cp "$T/unmigrated" "$T/unmigrated_big"
+head -c 2000000 /dev/urandom | base64 >> "$T/unmigrated_big"
+chmod +x "$T/unmigrated_big"
+cp "$T/migrated" "$T/migrated_big"
+head -c 2000000 /dev/urandom | base64 >> "$T/migrated_big"
+chmod +x "$T/migrated_big"
+
+echo "==> a LARGE unmigrated consumer must be reported even under set -o pipefail"
+out="$(set -o pipefail; _wbr_gpsd_unmigrated_consumers "$T/unmigrated_big")"
+if [[ "$out" != *unmigrated_big* ]]; then
+    fail "a $(stat -c%s "$T/unmigrated_big")-byte unmigrated consumer was NOT reported under pipefail: [$out] -- the guard fails OPEN on real binaries"
+else
+    ok "unmigrated_big ($(stat -c%s "$T/unmigrated_big") bytes), pipefail on: reported"
+fi
+
+echo "==> and a LARGE migrated consumer is still clear under set -o pipefail"
+out="$(set -o pipefail; _wbr_gpsd_unmigrated_consumers "$T/migrated_big")"
+if [[ -n "$out" ]]; then
+    fail "migrated_big reported under pipefail: [$out]"
+else
+    ok "migrated_big: clear"
+fi
+
 echo "==> missing tools must fail CLOSED, not open"
 # A PATH with neither strings nor grep. The guard must report every candidate
 # rather than coming back empty, which would read as "everything is migrated".
 mkdir -p "$T/emptybin"
 out="$(PATH="$T/emptybin" _wbr_gpsd_unmigrated_consumers "$T/migrated")"
 if [[ -z "$out" ]]; then
-    fail "with no strings/grep the guard came back EMPTY -- fails open"
+    fail "with no strings the guard came back EMPTY -- fails open"
 else
-    ok "no strings/grep: [$out]"
+    ok "no strings: [$out]"
 fi
-# grep alone missing was a separate hole, closed later than the strings one.
+# grep is no longer used at all -- the guard matches in the shell, because the
+# pipeline it replaced was a fail-open under pipefail. Assert the independence
+# rather than deleting the case: with ONLY strings on PATH the guard must still
+# give both answers correctly, not fall back to reporting everything.
 mkdir -p "$T/stringsonly"
 if command -v strings >/dev/null 2>&1; then
     ln -sf "$(command -v strings)" "$T/stringsonly/strings"
-    # A MIGRATED binary, deliberately: an unmigrated one is reported by the
-    # normal scan anyway, so a non-empty answer would prove nothing about the
-    # fail-closed branch. Only a migrated binary distinguishes "fell back to
-    # reporting everything" from "scanned and found a device path".
-    out="$(PATH="$T/stringsonly" _wbr_gpsd_unmigrated_consumers "$T/migrated")"
-    if [[ -z "$out" ]]; then
-        fail "with strings but no grep the guard came back EMPTY -- fails open"
+    out="$(PATH="$T/stringsonly" _wbr_gpsd_unmigrated_consumers "$T/unmigrated")"
+    if [[ "$out" != *unmigrated* || "$out" == *"cannot verify"* ]]; then
+        fail "without grep the guard could not scan: [$out]"
     else
-        ok "strings without grep: [$out]"
+        ok "no grep needed, unmigrated still reported: [$out]"
+    fi
+    out="$(PATH="$T/stringsonly" _wbr_gpsd_unmigrated_consumers "$T/migrated")"
+    if [[ -n "$out" ]]; then
+        fail "without grep a migrated binary was reported: [$out]"
+    else
+        ok "no grep needed, migrated still clear"
     fi
 fi
 
