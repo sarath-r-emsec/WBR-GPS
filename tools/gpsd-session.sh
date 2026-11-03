@@ -188,6 +188,10 @@ PY
 # a symbol name -- `strings` reads symbol tables, so a symbol would work until
 # the first consumer shipped stripped.
 # Must match kClientMarker in src/client.cpp exactly.
+# The client nonce. src/client.cpp emits this and nothing else does; it is
+# kept referenced through a volatile so it survives -O2 and stripping.
+readonly _WBR_GPSD_CLIENT_MARKER="wbr-gpsd-client-present-v1"
+
 _wbr_gpsd_unmigrated_consumers() {
     local b out="" _s
 
@@ -257,6 +261,29 @@ _wbr_gpsd_unmigrated_consumers() {
             out+="${out:+, }${b##*/}"
             continue
         fi
+
+        # MARKER FIRST, and upstream's objection does not apply to it.
+        #
+        # 24426ad replaced a "contains the string wbr-gpsd" test with a
+        # device-path test, because a consumer built WITHOUT the client still
+        # carries "wbr-gpsd" in its help text while opening the tty itself.
+        # That objection is correct, and it does not touch this check: the
+        # marker is a deliberate NONCE emitted only by src/client.cpp, not a
+        # phrase that can appear in prose.
+        #
+        # Device-paths-alone was adopted here and then MEASURED to fail closed
+        # on every real consumer on this rig, because gsm_monitor compiles the
+        # standalone GPS reader unconditionally, so a daemon build names
+        # devices too:
+        #
+        #   gsm_monitor   (daemon build) .. 2 device strings, marker present
+        #   phase2_server (daemon build) .. 1 device string,  marker present
+        #
+        # With no marker test every launcher refused to start the daemon, so
+        # nothing had GPS at all -- a worse failure than the one 24426ad fixed.
+        # A binary carrying the client can reach the daemon whatever else it
+        # also contains, so that is tested first and settles it.
+        [[ "$_s" == *"$_WBR_GPSD_CLIENT_MARKER"* ]] && continue
 
         # /dev/gpsdo was missing and belongs here: it is THIS project's own
         # kDefaultSerialPath (gps_types.hpp) and the symlink install.sh's udev
