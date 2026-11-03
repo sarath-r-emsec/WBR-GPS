@@ -313,8 +313,45 @@ static void test_dwell_measured_in_absolute_milliseconds()
     a.primary_usable_held_ms = 5000; ASSERT_TRUE(select_position(a) == PositionPick::Primary);
 }
 
+// THE RETAINED-POSITION PREFERENCE, WHICH NOTHING COVERED.
+//
+// Every other no-fix test in THIS file leaves both has_retained_position flags
+// false, so deleting the two lines in position_select.cpp that read them left
+// this file green. Not the whole suite: review measured that two_receivers
+// catches it too, at the integration level (position_source and the retained
+// latitude). These tests are worth having because they localise the failure to
+// select_position instead of to a daemon test, not because nothing covered it.
+//
+// It matters because publish() moves the position WITH the label: naming a
+// receiver that has never fixed publishes its all-zero store and destroys the
+// other one's retained position -- 0,0 in the flat compatibility fields
+// WBR-GSM reads, fix_age_ms -1 claiming no fix was ever held, last_known null.
+static void test_no_fix_prefers_the_receiver_holding_a_position()
+{
+    SelectInputs in;
+    in.primary_open  = true; in.primary_has_fix  = false;
+    in.fallback_open = true; in.fallback_has_fix = false;
+    in.fallback_has_retained_position = true;   // only the fallback has one
+    // Bare primary-first would publish the primary's empty store over it.
+    ASSERT_TRUE(select_position(in) == PositionPick::Fallback);
+}
+
+// ...but the preference must not INVERT the primary-first rule: between two
+// receivers that both hold a position, the primary still wins.
+static void test_no_fix_keeps_primary_first_when_both_hold_a_position()
+{
+    SelectInputs in;
+    in.primary_open  = true; in.primary_has_fix  = false;
+    in.fallback_open = true; in.fallback_has_fix = false;
+    in.primary_has_retained_position  = true;
+    in.fallback_has_retained_position = true;
+    ASSERT_TRUE(select_position(in) == PositionPick::Primary);
+}
+
 static void run_tests()
 {
+    test_no_fix_prefers_the_receiver_holding_a_position();
+    test_no_fix_keeps_primary_first_when_both_hold_a_position();
     test_alternating_fix_states_alternate_the_source();
     test_hysteresis_applies_only_to_the_switch_back();
     test_dwell_never_costs_a_position();
