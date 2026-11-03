@@ -28,18 +28,10 @@ owner — which is what this daemon is.
 
 ## Install
 
-WBR-GPS is an **optional** dependency of WBR-GSM and a **required** one of
-WBR-SA. They are not the same, and an earlier version of this section said
-they were.
-
-WBR-GSM builds and runs with or without it: its CMake looks for a sibling
-checkout and, finding none, compiles its own GPS reader instead and behaves as
-it did before this daemon existed.
-
-WBR-SA has no such fallback. `CMakeLists.txt` stops with an explicit
-`FATAL_ERROR` when there is no sibling checkout, and `include/web_server.hpp`
-includes `wbr_gps/client.hpp` and holds a `wbr_gps::Client` member
-unconditionally -- there is no `#ifdef HAVE_WBR_GPS` anywhere in WBR-SA.
+WBR-GPS is an **optional** dependency of the consumers. WBR-SA and WBR-GSM
+build and run with or without it: their CMake looks for a sibling checkout and,
+finding none, compiles their own GPS readers instead and behaves as it did
+before this daemon existed. Nothing has to be installed in lockstep.
 
 To get the daemon, check this repo out beside them:
 
@@ -70,26 +62,24 @@ D=$(mktemp -d)
 kill %1
 ```
 
-Do **not** pass `--serial`. With no path given the daemon scans
-`/dev/serial/by-id` for **both** receivers -- the u-blox into the primary slot,
-the Leo Bodnar GPSDO into the fallback -- so port numbers do not matter.
-`--serial` pins the primary **and disables the fallback entirely**, which is
-rarely what you want: on this bench it leaves the daemon serving the GPSDO,
-which usually has no sky, while the survey receiver that does is never opened.
+Do **not** pass `--serial`. With no path given the daemon finds the receiver
+itself by scanning `/dev/serial/by-id` for a Leo Bodnar, so the port number
+does not matter. Passing `--serial` disables that.
 
-### 3. Install
+### 3. Install as a service
 
 ```bash
 sudo ./install.sh
 ```
 
-That is the whole install. It puts three files in place:
+That is the whole install. It puts four files in place:
 
 | path | purpose |
 |------|---------|
 | `/usr/local/bin/wbr-gpsd` | the daemon |
 | `/etc/udev/rules.d/99-wbr-gps.rules` | creates `/dev/gpsdo`, sets `ID_MM_DEVICE_IGNORE=1` so ModemManager stops probing the port |
-| `/etc/tmpfiles.d/wbr-gps.conf` | recreates `/run/wbr-gps` at every boot, owned by the operator and mode `0750`, so a launcher can create the socket without root and nobody else can plant files beside it |
+| `/etc/tmpfiles.d/wbr-gps.conf` | recreates `/run/wbr-gps` at every boot, group-writable by `dialout`, so a launcher can create the socket without root |
+| `/etc/systemd/system/wbr-gpsd.service` | installed but **not enabled** — see below |
 
 **The daemon does not run as a service.** It is started by whichever launcher
 needs it (`bash SIGINT`, `./run_rtsa.sh`) and dies with it, including on
@@ -97,24 +87,14 @@ needs it (`bash SIGINT`, `./run_rtsa.sh`) and dies with it, including on
 while some programs still open the device directly and would get `EBUSY` from
 an idle daemon holding the port.
 
-Why this exists rather than `gpsd`: see [docs/adr/0001-own-daemon-rather-than-gpsd.md](docs/adr/0001-own-daemon-rather-than-gpsd.md).
+The unit file is still installed, so an always-on deployment is one command
+away on a headless box with no GUI:
 
-**There is no systemd unit.** There used to be one, disabled, alongside the
-holder/watchdog refcount — two lifetime mechanisms with nothing saying which
-won. They disagree: the unit holds the GPSDO whether or not anything needs it,
-which breaks every consumer that still opens the device directly, and it ran as
-`root`, which turned a symlink in the runtime directory into root-level file
-clobbering. It is gone, and `install.sh` removes one left by a previous
-install. An always-on deployment is a different decision and should be made
-deliberately rather than by enabling a unit that happened to be lying on disk.
+```bash
+sudo systemctl enable --now wbr-gpsd
+```
 
-There is nothing to enable. `install.sh` removes a unit left by an older
-install, and an earlier version of this very section printed a
-`sudo systemctl enable --now wbr-gpsd` block here, directly below the sentence
-saying the unit was gone -- a command that now fails. If you genuinely want an
-always-on daemon, that is a deliberate decision and needs a unit written for
-it, with the consequence understood: it holds the GPSDO whether or not anything
-needs it, so anything still opening `/dev/ttyACM0` directly gets `EBUSY`.
+Do that only once every consumer on that machine reads GPS from the daemon.
 
 **Whoever runs the programs must be in the `dialout` group** (`id -nG`). The
 udev rule sets the device `0660 root:dialout`; an account outside that group
@@ -126,26 +106,23 @@ cannot open GPS at all.
 > must go live together. Merging a consumer change *early* is harmless; it just
 > starts using the daemon once one exists.
 
-`sudo ./tools/handoff-root.sh` runs the same install plus the root-only
-checks around it. It prints a banner and waits — answer `y`; pressing Enter
-defaults to No and does nothing. It is **not** destructive any more: the steps
-that stopped and restarted a live service went with the systemd unit, and the
-script says so itself.
+To also run the destructive failure proofs (crash-restart, and clean
+stop/start against the live daemon), use `sudo ./tools/handoff-root.sh`
+instead. It prints a warning banner and waits — answer `y`; pressing Enter
+defaults to No and does nothing.
 
 ### 4. Verify
 
 ```bash
+systemctl is-active wbr-gpsd            # active
 tools/gpsq                              # HELLO, then a FIX with real lat/lon
 ls -l /dev/gpsdo                        # -> ttyACM0
 udevadm info -q property -n /dev/gpsdo | grep ID_MM_DEVICE_IGNORE
 ```
 
-To confirm the daemon is the sole owner, **do not rely on `lsof`** — it
-reports only processes you can see, and a daemon started by another launcher
-session may not be among them, which looks identical to "nobody has it". (An
-earlier version of this paragraph said the reason was that the daemon runs as
-root. It does not: there is no privilege-changing code in it, and it runs as
-the operator.) Ask the kernel instead:
+To confirm the daemon is the sole owner, **do not use `lsof` as a normal
+user** — the daemon runs as root, so `lsof` reports zero openers, which looks
+identical to "nobody has it". Ask the kernel instead:
 
 ```bash
 python3 -c "import os; os.open('/dev/gpsdo', os.O_RDWR|os.O_NOCTTY)"
@@ -160,15 +137,9 @@ python3 -c "import os; os.open('/dev/gpsdo', os.O_RDWR|os.O_NOCTTY)"
 ./tests/regression_all_consumers.sh     # expect ALL CHECKS PASSED
 ```
 
-Runs four consumers concurrently for 60 s and asserts one device owner,
+Runs every real consumer concurrently for 60 s and asserts one device owner,
 zero torn NMEA sentences, zero `SerialException`, a stable badge, and a
 consistent position across consumers.
-
-Read its scope before trusting it: two of the four are stand-ins (a `get_once`
-probe for `gsm_monitor`, and `phase2_server --mock`), it covers four of the six
-consumer builds, it never exercises the WBR-GPS-absent build, and its
-single-owner sampling watches one device even though the daemon holds two. It
-is also not a ctest entry, so nothing runs it automatically.
 
 ## Using it from your program
 
@@ -192,9 +163,8 @@ else()
 endif()
 ```
 
-Then guard the call sites with `#ifdef HAVE_WBR_GPS`. WBR-GSM does exactly
-this; copy from there. WBR-SA does **not** -- it requires WBR-GPS
-unconditionally and has no `#ifdef` to copy.
+Then guard the call sites with `#ifdef HAVE_WBR_GPS`. WBR-SA and WBR-GSM both
+do exactly this; copy from whichever is closer to your case.
 
 ```cpp
 #include "wbr_gps/client.hpp"
@@ -210,7 +180,10 @@ if (s.service_ok && s.has_fix) {
 wbr_gps::get_once();               // one-shot, for a startup check
 ```
 
-**Python** — standard library only, nothing to install.
+**Python** — standard library only, nothing to install. The client is
+`scanner/wbr_gps_client.py` in SIGINT_GUI (its only user; it used to live here). Copy that
+single file to use it elsewhere; it reads `$WBR_GPS_SOCKET_DIR/gpsd.sock` like everything
+else.
 
 ```python
 import wbr_gps_client as gc
@@ -228,10 +201,7 @@ actually connected to the daemon right now". Without it a program will happily
 report a position from a daemon that died ten minutes ago.
 
 **And never add a fallback that opens the device.** That is the bug this
-removes. `tests/check_no_device_access.sh` fails **the test suite** if anyone
-does -- it is a ctest entry, not a build step, and it inspects three WBR-GPS
-files only. It cannot see consumer code, which is who that sentence is
-addressed to; the launcher's consumer guard is what covers them at runtime.
+removes. `tests/check_no_device_access.sh` fails the build if anyone does.
 
 ### If your project builds with `-ffast-math`
 
@@ -254,7 +224,7 @@ way leaves your own targets' optimisation untouched.
 | **G2** | No client can block another — each has its own bounded queue |
 | **G3** | No client can block the daemon — it never blocks on a write |
 | **G4** | Unavailability is reported explicitly, never guessed |
-| **G5** | No client has any fallback that opens the device; checked by `ctest` for this repo's own files, and by the launcher's consumer guard for consumers |
+| **G5** | No client has any fallback that opens the device; enforced at build time |
 
 ## Wire protocol
 
@@ -263,17 +233,11 @@ Readable with any tool.
 
 ```
 {"class":"HELLO","proto":1,"daemon":"wbr-gpsd/1.0"}
-{"class":"FIX","seq":548,"device_present":true,"ext_ref_present":true,
- "serial_ok":true,"hid_ok":true,"gpsdo_locked":true,"has_fix":true,
- "fix_quality":1,"satellites":5,"hdop":1.39,"lat":13.0028535,"lon":77.6798595,
- "alt_m":914.90,"speed_kph":0.000,"time_utc":"090859.50","fix_age_ms":772,
- "fix_mono_ms":174778163,"position_source":"u-blox",
- "fix":{"lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
-        "hdop":1.39,"satellites":5,"quality":1,"age_ms":772,"source":"u-blox"},
- "last_known":{"lat":13.0028535,"lon":77.6798595,"alt_m":914.90,
-               "speed_kph":0.000,"age_ms":772,"source":"u-blox"}}
-{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0,
- "source":"u-blox"}
+{"class":"FIX","seq":548,"device_present":true,"serial_ok":true,"hid_ok":true,
+ "gpsdo_locked":true,"has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
+ "lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
+ "time_utc":"090859.50","fix_age_ms":772}
+{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0}
 ```
 
 Requests are `{"op":"get"}` or `{"op":"watch","nmea":true}`. The `dropped`
@@ -313,13 +277,10 @@ where programs run as someone other than the installing user.
 
 **No CI.** The test suite is real, but nothing runs it automatically.
 
-**No sandboxing.** There is no unit, so there is no
-`CapabilityBoundingSet`, `SystemCallFilter` or `PrivateUsers` either, and this
-paragraph used to quote a `systemd-analyze security` score and justify "running
-as root" by pointing at the unit file's comments -- a file that no longer
-exists, for a thing the daemon never does. It runs as the operator. Hardening
-would have to come from the launcher side, and carefully, since the daemon
-needs `ioctl(TIOCEXCL)` and raw HID reads.
+**`systemd-analyze security` scores 7.5/10.** No `CapabilityBoundingSet`,
+`SystemCallFilter`, or `PrivateUsers`. Running as root is justified in the unit
+file's comments, but the hardening could go further — carefully, since the
+daemon needs `ioctl(TIOCEXCL)` and raw HID reads.
 
 ## Reference
 

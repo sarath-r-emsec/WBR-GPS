@@ -79,19 +79,21 @@ int64_t now_unix_ms()
 // --- command line -----------------------------------------------------------
 
 struct Options {
-    std::string socket_path = kDefaultSocketPath;
+    std::string socket_path = default_socket_path();
     std::string serial_path;                     // empty: auto-discover
     std::string hid_path;                        // empty: auto-discover
-    std::string lock_path   = "/run/wbr-gps/wbr-gpsd.pid";
+    // Upstream: default_lock_path() follows $WBR_GPS_SOCKET_DIR, so the lock
+    // and the socket move together for a prefix / --user install.
+    std::string lock_path   = default_lock_path();
     // DEFAULT EMPTY: leave socket ownership alone.
     //
-    // This defaulted to "dialout", and every launcher, test and documented
-    // invocation passes --group "" explicitly -- so the default was reachable
-    // only by typing the binary by hand, and it quietly did the opposite of
-    // what the deployment wants. The chown SUCCEEDS unprivileged, because
-    // POSIX lets a file owner set the group to any of its supplementary
-    // groups and the operator is in dialout, so a hand-started daemon handed
-    // its socket to the whole dialout group.
+    // Upstream defaulted this to "dialout". Every launcher, test and
+    // documented invocation passes --group "" explicitly, so the default was
+    // reachable only by typing the binary by hand, and it quietly did the
+    // opposite of what the deployment wants. The chown SUCCEEDS unprivileged,
+    // because POSIX lets a file owner set the group to any of its
+    // supplementary groups and the operator is in dialout, so a hand-started
+    // daemon handed its socket to the whole dialout group.
     //
     // tmpfiles/wbr-gps.conf reasons at length about the socket being
     // operator-only on the supported path. That was true but accidental: it

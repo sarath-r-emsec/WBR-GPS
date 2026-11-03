@@ -34,6 +34,22 @@ bool fill_addr(struct sockaddr_un& addr, const std::string& path)
     return true;
 }
 
+// Best-effort: create path's parent directory if it does not already exist,
+// so an unprivileged/prefix install (no /etc/tmpfiles.d entry -- e.g.
+// WBR_GPS_SOCKET_DIR pointed at a directory under $XDG_RUNTIME_DIR) needs no
+// separate install step for either the socket or the lock file. A no-op
+// when the directory is already there -- the common system-install case,
+// where /run/wbr-gps already exists with tmpfiles.d's group ownership,
+// which a plain mkdir() here must never touch. Silent on failure: the
+// open()/bind() that follows fails with its own clear ENOENT/EACCES either
+// way, so duplicating that diagnostic here would be redundant.
+void ensure_parent_dir(const std::string& path)
+{
+    const size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash == 0) return;
+    ::mkdir(path.substr(0, slash).c_str(), 0700);
+}
+
 // Is something already listening on this socket path? Used to distinguish a
 // stale file from a live daemon: unlinking a live daemon's socket would let
 // two daemons run, which is exactly what we must prevent.
@@ -81,6 +97,11 @@ bool Server::acquire_singleton(const std::string& lock_path)
         return false;
     }
 
+    // Upstream: the runtime directory may not exist yet. A --user install puts
+    // the socket under $XDG_RUNTIME_DIR with no tmpfiles.d entry to create it,
+    // so the daemon makes its own parent on first bind.
+    ensure_parent_dir(lock_path);
+
     // O_NOFOLLOW: the runtime directory is shared, and following a symlink
     // here would let whoever planted it choose the file that gets ftruncate'd
     // and written below. The directory is now owner-only, so this is
@@ -126,6 +147,8 @@ bool Server::listen_on(const std::string& sock_path, const char* group, mode_t m
                      sock_path.size(), kSunPathMax - 1, sock_path.c_str());
         return false;
     }
+
+    ensure_parent_dir(sock_path);
 
     if (socket_is_live(sock_path)) {
         std::fprintf(stderr, "[wbr-gpsd] another daemon is listening on %s\n",

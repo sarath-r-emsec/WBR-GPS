@@ -57,7 +57,9 @@
 # dies with it via pdeathsig: the failure direction is always "device
 # released", never "device held by nothing".
 
-WBR_GPSD_SOCK="${WBR_GPSD_SOCK:-/run/wbr-gps/gpsd.sock}"
+# Socket: WBR_GPSD_SOCK (this launcher's own override) > $WBR_GPS_SOCKET_DIR/gpsd.sock
+# (the variable the daemon and every consumer read) > the system default.
+WBR_GPSD_SOCK="${WBR_GPSD_SOCK:-${WBR_GPS_SOCKET_DIR:-/run/wbr-gps}/gpsd.sock}"
 WBR_GPSD_DIR="$(dirname "$WBR_GPSD_SOCK")"
 WBR_GPSD_HOLDERS="$WBR_GPSD_DIR/holders"
 # Binaries this launcher is about to run that might want GPS. Set by the
@@ -66,13 +68,13 @@ WBR_GPSD_CONSUMERS=("${WBR_GPSD_CONSUMERS[@]}")
 WBR_GPSD_HELD=0
 
 _wbr_gpsd_binary() {
-    if [[ -x /usr/local/bin/wbr-gpsd ]]; then
-        echo /usr/local/bin/wbr-gpsd
-        return 0
-    fi
     local here c
     here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    for c in "$here/build/wbr-gpsd" "$here/../WBR-GPS/build/wbr-gpsd"; do
+    # An install under $WBR_PREFIX wins over the system one; then PATH; then a
+    # build tree next to this script.
+    for c in ${WBR_PREFIX:+"$WBR_PREFIX/bin/wbr-gpsd"} /usr/local/bin/wbr-gpsd \
+             "$(command -v wbr-gpsd 2>/dev/null)" \
+             "$here/build/wbr-gpsd" "$here/../WBR-GPS/build/wbr-gpsd"; do
         [[ -x "$c" ]] && { echo "$c"; return 0; }
     done
     return 1
@@ -108,15 +110,40 @@ PY
 # gsm_monitor and bwi_server from OTHER repos, which may not have migrated, so
 # the GUI merging first would silently break them.
 #
-# Rather than demanding the repos merge in lockstep, look at the binaries. The
-# question is whether a binary CAN REACH THE DAEMON, because that is the one
-# thing a binary actually tells you:
+# Rather than demanding the repos merge in lockstep, look at the binaries.
+# The ONLY question that matters is whether a binary can open the device, so
+# that is the only thing tested:
 #
-#   carries the wbr-gpsd client marker .. can reach it -> safe
-#   no marker, references a device path . cannot reach it and opens the
-#                                         device directly -> UNMIGRATED
-#   no marker, no device path ........... unrelated -> safe
-#   not installed ....................... cannot be broken -> safe
+#   references a device path ................ CAN open it -> UNMIGRATED
+#   references neither ..................... cannot -> safe
+#   not installed .......................... cannot be broken -> safe
+#
+# An earlier version checked for the string "wbr-gpsd" FIRST and treated a hit
+# as proof of migration. That was wrong, and it took a build to notice: since
+# WBR-GPS became an optional dependency, a consumer built WITHOUT it still
+# carries "wbr-gpsd" in its help text ("--gps-socket is ignored: this build has
+# no wbr-gpsd client") while opening /dev/ttyACM0 directly. Measured on a
+# standalone phase2_server: 2 wbr-gpsd strings AND 2 device strings. The old
+# order classified it as migrated and would have started the daemon on top of
+# it -- precisely the breakage this guard exists to prevent.
+#
+# Testing only for device paths cannot make that mistake. A migrated binary has
+# NONE: the client library contains no device code by construction, and
+# tests/check_no_device_access.sh fails the build if that ever changes. Verified
+# on the real binaries -- daemon-build gsm_monitor and phase2_server both have
+# zero device strings; the standalone builds of each have two.
+#
+# The failure direction is also right. A false "unmigrated" (some unrelated
+# binary happens to embed a tty path) only declines to start the daemon, and
+# every program keeps working exactly as it did before wbr-gpsd existed.
+#
+# Two corrections to the above, both measured. The device list now also covers
+# /dev/gpsdo (this project's own kDefaultSerialPath) and serial/by-path, which
+# a standalone consumer could name to escape the test entirely. And the test is
+# no longer a `strings | grep -q` pipeline, because that failed OPEN under
+# `set -o pipefail` on any binary large enough for strings to still be writing
+# when grep exited -- see the function body.
+
 #
 # TWO EARLIER VERSIONS OF THIS TEST WERE WRONG IN OPPOSITE DIRECTIONS, and the
 # shape of both mistakes is worth keeping.
@@ -161,38 +188,6 @@ PY
 # a symbol name -- `strings` reads symbol tables, so a symbol would work until
 # the first consumer shipped stripped.
 # Must match kClientMarker in src/client.cpp exactly.
-readonly _WBR_GPSD_CLIENT_MARKER="wbr-gpsd-client-present-v1"
-
-# WHY THERE IS NO SECOND, LOOSER SIGNAL.
-#
-# A consumer built against a WBR-GPS older than the commit that introduced the
-# marker talks to the daemon perfectly well and carries no marker, so this
-# function reports it as unmigrated and the launcher declines to start the
-# daemon. That costs a rebuild of the consumer, and the obvious fix is to
-# accept some second string as evidence that a client is present.
-#
-# That was tried, with kDefaultSocketPath ("/run/wbr-gps/gpsd.sock"), and it
-# was wrong. Two measurements killed it:
-#
-#   * client.cpp never references that constant. It is a DEFAULT ARGUMENT in
-#     client.hpp, materialised at the CALL SITE, so it appears in no built
-#     libwbr_gps_core.a at all -- it is not a property of linking the client,
-#     and a consumer that always passes an explicit path never carries it.
-#   * it is documentation-shaped, so anything may contain it. WBR-SA already
-#     prints it verbatim in phase2_server's --help text. Review built a
-#     standalone binary carrying that same help line, with no client, opening
-#     /dev/ttyACM0 itself -- and the widened guard called it MIGRATED. The
-#     daemon would then have taken its port with TIOCEXCL: exactly the
-#     starvation this function exists to prevent.
-#
-# The marker is a deliberate nonce that only client.cpp holds. The rebuild it
-# costs is a usability complaint; failing open is a correctness one. A guard
-# that occasionally asks for a rebuild is worth more than one that can be
-# defeated by a line of help text. If the rebuild ever becomes genuinely
-# unacceptable the answer is an EXPLICIT operator assertion -- an allowlist, or
-# a stamp installed beside the binary -- never a string whose meaning the guard
-# has to guess.
-
 _wbr_gpsd_unmigrated_consumers() {
     local b out="" _s
 
@@ -235,28 +230,42 @@ _wbr_gpsd_unmigrated_consumers() {
 
     for b in "$@"; do
         [[ -n "$b" && -x "$b" ]] || continue
-
+        # NO PIPELINE HERE, AND THAT IS DELIBERATE.
+        #
+        # This was `strings "$b" | grep -qE ...`, and that was a FAIL-OPEN on
+        # every real launcher. grep -q exits the instant it matches and closes
+        # the pipe; strings is then killed by SIGPIPE; and under
+        # `set -o pipefail` the pipeline reports 141, so the branch never fires
+        # and the consumer is silently treated as migrated. The daemon then
+        # starts on top of a binary that opens the tty itself and starves it --
+        # exactly what this function exists to prevent. drive-survey.sh,
+        # handoff-root.sh, run_rtsa.sh and wbr-docker's run-sigint.sh all set
+        # pipefail, so it was live, not theoretical.
+        #
+        # Measured on an installed 942 KB gsm_monitor with device strings and
+        # no client: pipefail off -> reported, pipefail on -> clear.
+        #
+        # It hid from the suite structurally: SIGPIPE needs the producer still
+        # writing when the consumer leaves, and every fixture in
+        # check_consumer_guard.sh is ~16 KB, so strings finishes first and the
+        # bug cannot reproduce at that size. A padded 2.7 MB fixture reproduces
+        # it every time, and now does.
         _s="$(strings "$b" 2>/dev/null)"
         if [[ -z "$_s" ]]; then
-            # An executable that yields no strings at all cannot be checked,
-            # so assume the worst rather than starting a daemon over it.
+            # An executable that yields no strings cannot be checked, so
+            # assume the worst rather than starting a daemon over it.
             out+="${out:+, }${b##*/}"
             continue
         fi
 
-        # Has a client -> can reach the daemon -> its backend choice at runtime
-        # is the operator's, not ours to pre-empt.
-        [[ "$_s" == *"$_WBR_GPSD_CLIENT_MARKER"* ]] && continue
-
-        # No client, so the daemon is unreachable from it. Does it open a
-        # device itself? Then taking the port really would starve it.
-        #
-        # /dev/gpsdo belongs in this list and was missing: it is THIS project's
-        # own kDefaultSerialPath (gps_types.hpp) and the symlink install.sh's
-        # udev rule creates, so it is the likeliest path a consumer names.
-        # Review measured a standalone consumer whose only device reference was
-        # /dev/gpsdo escaping the test entirely. serial/by-path is the same
-        # omission one level down.
+        # /dev/gpsdo was missing and belongs here: it is THIS project's own
+        # kDefaultSerialPath (gps_types.hpp) and the symlink install.sh's udev
+        # rule creates, so it is the likeliest path a consumer names. Measured:
+        # a standalone consumer whose only device reference was /dev/gpsdo
+        # escaped this test entirely. serial/by-path is the same omission one
+        # level down. ${b##*/} rather than basename(1), because basename is an
+        # external command and so is missing in exactly the stripped-PATH case
+        # the preflight above exists for.
         if [[ "$_s" == *"/dev/ttyACM"*  || "$_s" == *"/dev/gpsdo"*     || \
               "$_s" == *"serial/by-id"* || "$_s" == *"serial/by-path"* ]]; then
             out+="${out:+, }${b##*/}"
@@ -278,6 +287,24 @@ wbr_gpsd_session_start() {
         return 0
     fi
     if [[ ! -w "$WBR_GPSD_DIR" ]]; then
+        # NOT WRITABLE IS NOT AUTOMATICALLY A FAILURE.
+        #
+        # With systemd/wbr-gpsd.service active, RuntimeDirectory=wbr-gps,
+        # RuntimeDirectoryMode=0755 and User=root leave /run/wbr-gps
+        # root-owned, so an operator launcher cannot create a holder file --
+        # and does not need to. The service owns the daemon for the life of the
+        # MACHINE, not the life of this launcher, so there is no reference to
+        # count and nothing for us to start or stop.
+        #
+        # Printing "GPS unavailable" here would be a false alarm that reads
+        # exactly like the bug this whole file exists to remove: the consumer
+        # would get a perfectly good fix while the launcher said it could not.
+        # So ask the socket before complaining.
+        if _wbr_gpsd_answering; then
+            echo "[gps] wbr-gpsd already running and owned elsewhere (systemd unit?)" >&2
+            echo "[gps] -- using it; no holder needed." >&2
+            return 0
+        fi
         echo "[gps] $WBR_GPSD_DIR not writable by $(id -un) -- GPS unavailable" >&2
         return 0
     fi
