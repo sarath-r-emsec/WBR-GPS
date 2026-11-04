@@ -143,6 +143,13 @@ consistent position across consumers.
 
 ## Using it from your program
 
+> **Integrating from outside this repo** — another project, another language, or
+> an agent wiring an existing script to the daemon — read
+> [`docs/INTEGRATION.md`](docs/INTEGRATION.md). It is self-contained: the socket
+> path, the wire contract field by field, who starts the daemon and how to choose
+> between two attached receivers, a standard-library Python client, and the
+> failure modes. Nothing to link or vendor.
+
 **C++**
 
 Make it optional, so your program still builds where WBR-GPS is not checked
@@ -183,7 +190,8 @@ wbr_gps::get_once();               // one-shot, for a startup check
 **Python** — standard library only, nothing to install. The client is
 `scanner/wbr_gps_client.py` in SIGINT_GUI (its only user; it used to live here). Copy that
 single file to use it elsewhere; it reads `$WBR_GPS_SOCKET_DIR/gpsd.sock` like everything
-else.
+else. Outside the WBR tree, where that file is not to hand,
+[`docs/INTEGRATION.md`](docs/INTEGRATION.md) carries an equivalent client in full.
 
 ```python
 import wbr_gps_client as gc
