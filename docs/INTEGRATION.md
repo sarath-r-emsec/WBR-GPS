@@ -49,6 +49,9 @@ Which branch of WBR-GPS matters only for receiver choice:
 | `main` (`eb6001b`) | Leo Bodnar GPSDO **only** | — |
 | `feat/sparkfun-gnss` (`40eced3`) | u-blox/SparkFun first, then Leo Bodnar | `position_source` |
 
+Later builds add `fix`, `last_known`, `ext_ref_present` and `fix_mono_ms` as well
+-- see section 5.
+
 Both speak the same protocol otherwise.
 
 ### Working against the currently published `main`
@@ -184,7 +187,7 @@ Then `FIX` objects:
 {"class":"FIX","seq":548,"device_present":true,"serial_ok":true,"hid_ok":true,
  "gpsdo_locked":true,"has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
  "lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
- "time_utc":"090859.50","fix_age_ms":772,"position_source":"ublox"}
+ "time_utc":"090859.50","fix_age_ms":772,"position_source":"u-blox"}
 ```
 
 | field | type | meaning |
@@ -202,8 +205,8 @@ Then `FIX` objects:
 | `alt_m` | float | metres |
 | `speed_kph` | float | from RMC |
 | `time_utc` | string | NMEA `hhmmss.ss`, not a date |
-| `fix_age_ms` | int | age of the position; **0 means "never had one"**, not "fresh" |
-| `position_source` | string | `feat/sparkfun-gnss` only: which receiver the position came from |
+| `fix_age_ms` | int | age of the position. The never-fixed sentinel **differs between builds** -- `0` on `main` and `feat/sparkfun-gnss`, `-1` on later ones. Never infer "fresh" from a small value: decide on `has_fix` first, and only then use the age |
+| `position_source` | string | which receiver the position came from. Exactly `"u-blox"` or `"lbe-1421"` (`gps_types.hpp`'s `kPositionSourceUBlox` / `kPositionSourceLeoBodnar`), or `""` before the first fix. **Match those spellings, not `"ublox"`.** Absent on `main` (`eb6001b`); present on `feat/sparkfun-gnss` and later |
 
 With `watch`, raw sentences arrive too:
 
@@ -212,9 +215,24 @@ With `watch`, raw sentences arrive too:
 ```
 
 **Treat the object as open: ignore keys you do not know.** The field list above is
-what `main` and `feat/sparkfun-gnss` emit; newer builds add fields (`last_known`,
-`ext_ref_present`, `fix_mono_ms` among them). A client that rejects unexpected
-keys will break on the next daemon update for no reason.
+what `main` and `feat/sparkfun-gnss` emit. Later builds add four more:
+
+| field | type | meaning |
+|---|---|---|
+| `ext_ref_present` | bool | same value as `device_present`, under a name that says what it means: a Leo Bodnar is on USB, so an SDR can be pointed at an external 10 MHz |
+| `fix_mono_ms` | int | monotonic timestamp of the position, the raw input to `fix_age_ms` |
+| `fix` | object or `null` | the position **and its trust metadata together**; non-null only while the position is trustworthy |
+| `last_known` | object or `null` | non-null whenever a position has ever been measured, fix or not, carrying its real age |
+
+A client that rejects unexpected keys breaks on the next daemon update for no
+reason, so ignore what you do not recognise.
+
+**`fix` and `last_known` contain their own `lat`/`lon`, and that is a trap for a
+substring parser.** The daemon emits the flat fields FIRST and the nested objects
+LAST, deliberately, so that a scanner looking for the first `"lat":` in the line
+finds the flat one. Reverse the order and every such client silently starts
+reading the nested copy. **Parse with a real JSON parser** -- the client in
+section 6 uses `json.loads` and is safe -- and never grep the line for `lat=`.
 
 `dropped` is how a client learns it fell behind — the daemon tells it rather than
 hiding it. Every double is guarded against NaN/Inf before encoding, so the output
