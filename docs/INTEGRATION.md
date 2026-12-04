@@ -48,12 +48,14 @@ receivers open, chooses between them itself, and emits every field in section 5.
 | ref | status |
 |---|---|
 | `main` | **use this.** Both receivers, `position_source`, `fix`, `last_known`, `ext_ref_present`, `fix_mono_ms` |
-| `feat/sparkfun-gnss` | history. `git cherry -v main feat/sparkfun-gnss` marks all six of its commits as already present in `main`, and the net diff toward it is 5675 deletions against 1036 insertions — it would *remove* this document, `receiver_paths`, `test_two_receivers` and the watchdog checks. Checked 4 Dec 2026 |
+| `feat/sparkfun-gnss` | history. `git cherry -v main feat/sparkfun-gnss` marks all six of its commits `-`, i.e. already present in `main` — they were re-applied under new SHAs, so they are patch-equivalent rather than ancestors. Checking out the branch would *remove* this document, `receiver_paths`, `test_two_receivers` and the watchdog checks. Re-check with `git cherry -v main feat/sparkfun-gnss` and `git diff --shortstat main feat/sparkfun-gnss` rather than trusting a count pasted here, which goes stale every time `main` moves |
 | `feat/gps-proxy-daemon`, `feat/portable-paths`, `feat/prefix-install` | history. Strictly behind `main`: zero commits not in it |
 
-Nothing is built from those refs. The one thing on `feat/sparkfun-gnss` that is
-genuinely not on `main` is `python/wbr_gps_client.py`, and that is deliberate —
-`eb6001b` moved it to `scanner/wbr_gps_client.py` in SIGINT_GUI, its only user.
+Nothing is built from those refs. Exactly two files on `feat/sparkfun-gnss` are
+genuinely absent from `main` — `python/wbr_gps_client.py` and its
+`python/test_wbr_gps_client.py` — and that is deliberate: `eb6001b`, which is an
+ancestor of `main`, deleted both when the client moved to
+`scanner/wbr_gps_client.py` in SIGINT_GUI, its only user.
 Section 6 carries an equivalent client in full for anyone outside the WBR tree.
 
 ### Do not pick the receiver yourself
@@ -125,9 +127,18 @@ SOCK="${SOCK:-/run/wbr-gps/gpsd.sock}"
 test -S "$SOCK" && echo "a daemon is serving on $SOCK"
 ```
 
-If a socket is already there, **use it, do not start a second daemon.** A second
-one refuses on the singleton lock (`/run/wbr-gps/wbr-gpsd.pid`) anyway, but the
+If a socket is already there, **use it, do not start a second daemon.** The
 first one already owns the receiver and serves any number of clients.
+
+**Do not lean on the singleton lock to enforce that for you.** The lock is
+`wbr-gpsd.pid` *beside the resolved socket* — it moves with `$WBR_GPS_SOCKET` and
+`$WBR_GPS_SOCKET_DIR` exactly as the socket does (`default_lock_path()`,
+`src/gps_types.cpp`). So it only serialises two daemons that resolved the **same**
+socket path. Two launchers that resolve *different* paths — the normal failure in
+a prefix or container install, which is the case this section exists for — take
+no lock against each other at all, and the collision surfaces one layer down as
+`TIOCEXCL` refusing the device: still safe, but the diagnostic degrades from
+"already running" to "device busy".
 
 ---
 
@@ -209,6 +220,7 @@ arrives.
 | `--stale-ms N` | how long a position stays trustworthy, in ms (default `10000`) |
 | `--by-id-dir PATH` | override `/dev/serial/by-id` for the receiver scan; for tests |
 | `--foreground` | accepted and ignored — the daemon never daemonises |
+| `--help`, `-h` | print usage to stdout and exit 0 |
 
 ---
 
@@ -266,8 +278,23 @@ come first by design — see the parser warning below.
 With `watch`, raw sentences arrive too:
 
 ```json
-{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0}
+{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0,
+ "source":"u-blox"}
 ```
+
+| field | type | meaning |
+|---|---|---|
+| `raw` | string | the sentence as received, checksum included |
+| `t_unix_ms` | int | wall-clock arrival time |
+| `dropped` | int | sentences this client missed by falling behind |
+| `source` | string | **which receiver this sentence came from** — same spellings as `position_source`, or `""` if unknown |
+
+`source` is the per-sentence counterpart of `position_source`, and a `watch`
+consumer that writes one capture file needs it: with two receivers attached the
+raw stream can change which one it carries on a replug, and without the tag that
+switch is unannounced and the capture cannot be split apart afterwards. Only the
+receiver currently feeding the published position is broadcast, so the stream
+does not interleave two devices — it hands over between them.
 
 **Treat the object as open: ignore keys you do not know.** Current `main` emits
 all of these, including the four that older revisions of this document described
@@ -432,7 +459,12 @@ placed somewhere else.
 With `socat`, if it happens to be present:
 
 ```bash
-printf '{"op":"get"}\n' | socat - UNIX-CONNECT:/run/wbr-gps/gpsd.sock
+# Resolve the path first -- the same two lines as section 3. Hardcoding
+# /run/wbr-gps/gpsd.sock here is the bug section 3 opens with.
+SOCK="${WBR_GPS_SOCKET:-${WBR_GPS_SOCKET_DIR:+$WBR_GPS_SOCKET_DIR/gpsd.sock}}"
+SOCK="${SOCK:-/run/wbr-gps/gpsd.sock}"
+
+printf '{"op":"get"}\n' | socat - UNIX-CONNECT:"$SOCK"
 ```
 
 ---

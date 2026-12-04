@@ -258,9 +258,12 @@ variable counts as unset.
  "lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
  "time_utc":"090859.50","fix_age_ms":772,"fix_mono_ms":41234567,
  "position_source":"u-blox","fix":{...},"last_known":{...}}
-{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0}
+{"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0,
+ "source":"u-blox"}
 ```
 
+An NMEA line's `source` names the receiver that sentence came from, so a
+`watch` consumer writing one capture file can tell when the stream handed over.
 `fix_age_ms` is `-1`, not `0`, when no fix has ever been seen. `position_source`
 is `"u-blox"` or `"lbe-1421"` and is the only field that says which of the two
 receivers the position came from. The flat `lat`/`lon` are emitted **before** the
