@@ -82,8 +82,10 @@ struct Options {
     std::string socket_path = default_socket_path();
     std::string serial_path;                     // empty: auto-discover
     std::string hid_path;                        // empty: auto-discover
-    // Upstream: default_lock_path() follows $WBR_GPS_SOCKET_DIR, so the lock
-    // and the socket move together for a prefix / --user install.
+    // default_lock_path() resolves the same way default_socket_path() does
+    // ($WBR_GPS_SOCKET, then $WBR_GPS_SOCKET_DIR, then the compiled-in
+    // default), so the lock and the socket move together for a prefix /
+    // --user install and never end up in two different directories.
     std::string lock_path   = default_lock_path();
     // DEFAULT EMPTY: leave socket ownership alone.
     //

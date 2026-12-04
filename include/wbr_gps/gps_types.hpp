@@ -15,21 +15,30 @@ inline constexpr int         kDefaultBaud       = 115200;
 int64_t now_mono_ms();
 
 // Resolves the socket path to use when the caller does not pass one
-// explicitly: $WBR_GPS_SOCKET_DIR/gpsd.sock if that env var is set, else the
-// compiled-in kDefaultSocketPath (/run/wbr-gps/gpsd.sock). The env var is how
-// an unprivileged/prefix install with no /etc/tmpfiles.d entry (e.g. a
-// $XDG_RUNTIME_DIR/wbr-gps directory, no root needed) moves the daemon AND
-// every client to the same non-default location by setting one variable
-// once, instead of a --socket flag that has to be repeated identically on
-// every consumer. See CMakeLists.txt's WBR_GPS_SYSTEM_SERVICE option and
-// Server::listen_on()'s ensure_parent_dir() (server.cpp), which creates that
-// directory on first bind so this path needs no separate install step at
-// all.
+// explicitly. THIS ORDER IS THE PUBLISHED CONTRACT -- docs/INTEGRATION.md
+// section 3 tells every consumer, in any language, to resolve it this way:
+//
+//   1. $WBR_GPS_SOCKET      -- a complete path; overrides everything
+//   2. $WBR_GPS_SOCKET_DIR  -- a directory; the socket is gpsd.sock inside it
+//   3. kDefaultSocketPath   -- /run/wbr-gps/gpsd.sock
+//
+// Do not hardcode (3). The env vars are how an unprivileged/prefix install
+// with no /etc/tmpfiles.d entry (e.g. a $XDG_RUNTIME_DIR/wbr-gps directory,
+// no root needed) moves the daemon AND every client to the same non-default
+// location by setting one variable once, instead of a --socket flag that has
+// to be repeated identically on every consumer. A client that hardcodes (3)
+// reports "service down" on exactly those installs, with a healthy daemon
+// two directories away -- which is what the wbr container root does, so
+// hardcoding it is not a theoretical mistake. See CMakeLists.txt's
+// WBR_GPS_SYSTEM_SERVICE option and Server::listen_on()'s
+// ensure_parent_dir() (server.cpp), which creates that directory on first
+// bind so this path needs no separate install step at all.
 std::string default_socket_path();
 
-// Same env-var-first resolution as default_socket_path(), for the daemon's
-// own pid lockfile (main.cpp's Options::lock_path default) -- so
-// WBR_GPS_SOCKET_DIR moves both files together, not just the socket.
+// The same resolution as default_socket_path(), for the daemon's own pid
+// lockfile (main.cpp's Options::lock_path default): the lock always lands
+// beside the socket, so two daemons that resolved the same socket contend for
+// the same lock. With $WBR_GPS_SOCKET naming a file, that is its directory.
 std::string default_lock_path();
 
 // One complete view of GPS state. Every health field is independent on

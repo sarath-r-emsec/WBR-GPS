@@ -83,8 +83,37 @@ The common case. Socket path, in precedence order:
 2. `$WBR_GPS_SOCKET_DIR/gpsd.sock` if set
 3. `/run/wbr-gps/gpsd.sock` — the default
 
+**Resolve all three. Do not hardcode (3).** This is the single most common
+integration bug, and it is silent: a client that only ever looks at
+`/run/wbr-gps/gpsd.sock` reports "GPS service down" on every prefix or
+container install, with a healthy daemon serving two directories away and
+nothing in the error to say so. The `wbr` container root is exactly such an
+install — it puts the socket under `$XDG_RUNTIME_DIR/wbr-gps` and exports
+`WBR_GPS_SOCKET_DIR` into every process — so this is not a theoretical case.
+
+Eleven lines, no dependency on this repo, for a client that does not link
+`wbr_gps_core` (see §8 for the one that does):
+
+```cpp
+#include <cstdlib>
+#include <string>
+
+// Keep this in step with wbr_gps::default_socket_path(). An env var that is
+// exported but empty counts as unset.
+inline std::string wbr_gps_socket_path()
+{
+    if (const char* s = std::getenv("WBR_GPS_SOCKET");     s && *s) return s;
+    if (const char* d = std::getenv("WBR_GPS_SOCKET_DIR"); d && *d)
+        return std::string(d) + "/gpsd.sock";
+    return "/run/wbr-gps/gpsd.sock";
+}
+```
+
 ```bash
-test -S /run/wbr-gps/gpsd.sock && echo "a daemon is serving"
+# the same rule in shell
+SOCK="${WBR_GPS_SOCKET:-${WBR_GPS_SOCKET_DIR:+$WBR_GPS_SOCKET_DIR/gpsd.sock}}"
+SOCK="${SOCK:-/run/wbr-gps/gpsd.sock}"
+test -S "$SOCK" && echo "a daemon is serving on $SOCK"
 ```
 
 If a socket is already there, **use it, do not start a second daemon.** A second

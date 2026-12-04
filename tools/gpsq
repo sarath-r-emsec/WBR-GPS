@@ -25,10 +25,21 @@ import sys
 import time
 
 DEFAULT_SECONDS = 1.0
-# $WBR_GPS_SOCKET_DIR/gpsd.sock when set (same rule as wbr_gps::default_socket_path()),
-# else wbr_gps::kDefaultSocketPath.
-DEFAULT_SOCKET = (os.path.join(os.environ['WBR_GPS_SOCKET_DIR'], 'gpsd.sock')
-                  if os.environ.get('WBR_GPS_SOCKET_DIR') else '/run/wbr-gps/gpsd.sock')
+# The published precedence (docs/INTEGRATION.md section 3), identical to
+# wbr_gps::default_socket_path(): $WBR_GPS_SOCKET, then
+# $WBR_GPS_SOCKET_DIR/gpsd.sock, then wbr_gps::kDefaultSocketPath. This tool
+# used to implement only the middle one, so `gpsq` could not reach a daemon
+# the documented override had moved -- the diagnostic tool failing on exactly
+# the setup you would reach for it to diagnose.
+def _default_socket():
+    sock = os.environ.get('WBR_GPS_SOCKET')
+    if sock:
+        return sock
+    d = os.environ.get('WBR_GPS_SOCKET_DIR')
+    return os.path.join(d, 'gpsd.sock') if d else '/run/wbr-gps/gpsd.sock'
+
+
+DEFAULT_SOCKET = _default_socket()
 DEFAULT_REQUEST = '{"op":"get"}'
 
 USAGE = (
