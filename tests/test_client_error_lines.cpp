@@ -64,10 +64,10 @@ const char* kGoodFix =
     "\"alt_m\":500.00,\"speed_kph\":0.000,\"time_utc\":\"123519.00\","
     "\"fix_age_ms\":0,\"fix_mono_ms\":1000,\"position_source\":\"u-blox\"}\n";
 const char* kError = "{\"class\":\"ERROR\",\"msg\":\"encode failed\"}\n";
-// A message type this build does not know. client.cpp:235-237 says keeping a
-// daemon that sends these alive is DELIBERATE -- "a future message type this
-// build does not know must not look like a dead daemon" -- and nothing
-// asserted it, so narrowing the refresh to FIX/NMEA only left 21/21 green.
+// A message type this build does not know. Keeping a daemon that sends these
+// alive is DELIBERATE -- "a future message type this build does not know must
+// not look like a dead daemon", src/client.cpp -- and is asserted by
+// test_unknown_class_keeps_the_daemon_alive() below.
 const char* kFuture = "{\"class\":\"TELEMETRY\",\"cpu_pct\":3.5}\n";
 
 void serve(std::string path, const char* filler)
@@ -109,6 +109,9 @@ static void test_error_lines_do_not_pass_for_a_live_daemon()
     ASSERT_TRUE(dir != nullptr);
     const std::string sock = std::string(dir) + "/s.sock";
 
+    g_stop.store(false);
+    g_accepts.store(0);
+
     std::thread server(serve, sock, kError);
     ::usleep(300000);
 
@@ -148,10 +151,68 @@ static void test_error_lines_do_not_pass_for_a_live_daemon()
     ::rmdir(dir);
 }
 
+// The other half of the same rule, and the half that had no test: an
+// unrecognised class MUST keep the daemon alive. client.cpp refreshes liveness
+// for every line that is not {"class":"ERROR"}, deliberately, so that a message
+// type this build predates does not look like an outage. Nothing asserted it,
+// so narrowing that refresh to FIX/NMEA only -- which would make every future
+// daemon look dead to every old client -- left the suite fully green. It does
+// not any more.
+static void test_unknown_class_keeps_the_daemon_alive()
+{
+    char tmpl[] = "/tmp/wbrcf.XXXXXX";
+    const char* dir = ::mkdtemp(tmpl);
+    ASSERT_TRUE(dir != nullptr);
+    const std::string sock = std::string(dir) + "/s.sock";
+
+    g_stop.store(false);
+    g_accepts.store(0);
+
+    std::thread server(serve, sock, kFuture);
+    ::usleep(300000);
+
+    wbr_gps::Client c;
+    ASSERT_TRUE(c.start(sock));
+
+    bool got = false;
+    for (int i = 0; i < 40; ++i) {
+        const wbr_gps::Snapshot s = c.snapshot();
+        if (s.service_ok && s.has_fix) { got = true; break; }
+        ::usleep(100000);
+    }
+    ASSERT_TRUE(got);
+
+    // Well past the 6 s silence timeout, fed nothing but a class this build
+    // does not know. service_ok must still be true -- the opposite of the
+    // ERROR case above, from the same loop.
+    bool stayed_up = true;
+    for (int i = 0; i < 85; ++i) {        // ~8.5 s
+        if (!c.snapshot().service_ok) { stayed_up = false; break; }
+        ::usleep(100000);
+    }
+    if (!stayed_up) {
+        std::fprintf(stderr,
+                     "FAIL: an unrecognised class was treated as a dead daemon; "
+                     "every client older than a new message type would go dark\n");
+    }
+    ASSERT_TRUE(stayed_up);
+
+    // And the position it was serving before the unknown lines is still there.
+    const wbr_gps::Snapshot s = c.snapshot();
+    ASSERT_TRUE(s.has_fix);
+
+    g_stop.store(true);
+    c.stop();
+    ::unlink(sock.c_str());
+    server.detach();
+    ::rmdir(dir);
+}
+
 static void run_tests()
 {
     ::signal(SIGPIPE, SIG_IGN);
     test_error_lines_do_not_pass_for_a_live_daemon();
+    test_unknown_class_keeps_the_daemon_alive();
 }
 
 TEST_MAIN
