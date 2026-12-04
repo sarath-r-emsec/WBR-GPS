@@ -42,36 +42,45 @@ reads from the daemon. An always-on daemon owns the receiver full time and picks
 it by its own rules, which prevents a caller from choosing a different receiver
 (see §4).
 
-Which branch of WBR-GPS matters only for receiver choice:
+**Build from `main`.** It is the only ref a consumer should use. It holds both
+receivers open, chooses between them itself, and emits every field in section 5.
 
-| ref | receiver autodetect | extra wire field |
-|---|---|---|
-| `main` (`eb6001b`) | Leo Bodnar GPSDO **only** | — |
-| `feat/sparkfun-gnss` (`40eced3`) | u-blox/SparkFun first, then Leo Bodnar | `position_source` |
+| ref | status |
+|---|---|
+| `main` | **use this.** Both receivers, `position_source`, `fix`, `last_known`, `ext_ref_present`, `fix_mono_ms` |
+| `feat/sparkfun-gnss` | history. `git cherry -v main feat/sparkfun-gnss` marks all six of its commits as already present in `main`, and the net diff toward it is 5675 deletions against 1036 insertions — it would *remove* this document, `receiver_paths`, `test_two_receivers` and the watchdog checks. Checked 4 Dec 2026 |
+| `feat/gps-proxy-daemon`, `feat/portable-paths`, `feat/prefix-install` | history. Strictly behind `main`: zero commits not in it |
 
-Later builds add `fix`, `last_known`, `ext_ref_present` and `fix_mono_ms` as well
--- see section 5.
+Nothing is built from those refs. The one thing on `feat/sparkfun-gnss` that is
+genuinely not on `main` is `python/wbr_gps_client.py`, and that is deliberate —
+`eb6001b` moved it to `scanner/wbr_gps_client.py` in SIGINT_GUI, its only user.
+Section 6 carries an equivalent client in full for anyone outside the WBR tree.
 
-Both speak the same protocol otherwise.
+### Do not pick the receiver yourself
 
-### Working against the currently published `main`
+Earlier revisions of this document told you to pass `--serial`, because `main`
+autodetected the Leo Bodnar GPSDO and nothing else. **That is no longer true, and
+following it now costs you the fallback receiver.**
 
-This is the common case, and it works: `main` has no SparkFun knowledge, but it
-does not need any. Hand it the port and it reads whatever is there.
+`main` opens *both* ports and keeps both open — the SparkFun u-blox survey board
+in the primary slot, the Leo Bodnar GPSDO in the fallback slot — and parses each
+into its own store. Every tick `select_position()` decides which store feeds the
+published snapshot: the survey board while it has a usable fix, the GPSDO when it
+does not, with a dwell on the way back so the label cannot flap. `position_source`
+tells you which one you actually got.
+
+So the normal invocation names no device at all:
 
 ```bash
-wbr-gpsd --serial /dev/serial/by-id/usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00 \
-         --socket /run/wbr-gps/gpsd.sock &
+wbr-gpsd &        # socket path comes from the environment -- see section 3
 ```
 
-**An explicit `--serial` sticks even with a GPSDO attached.** That was the open
-question -- `main`'s autodetect looks for a Leo Bodnar, so it would be reasonable
-to fear it re-scans and steals the port back. Measured with both receivers
-present on one machine: the daemon stayed on the handed-over port and served its
-position, not the GPSDO's. See section 12.
-
-So on published `main`, pick the receiver yourself (section 4) and pass it in.
-`feat/sparkfun-gnss` makes the hand-over optional rather than required.
+`--serial PATH` still works, and still sticks with a GPSDO attached, but on
+current `main` it **pins one receiver and leaves the second port unopened**:
+`resolve_receiver_paths()` returns an empty fallback path, so there is nothing to
+hand over to, and `position_source` must be classified from the device path
+rather than being known from `by-id`. Use it only to force one specific board —
+a bench with two attached and a test that must read just one.
 
 ---
 
@@ -127,15 +136,18 @@ first one already owns the receiver and serves any number of clients.
 Only when nothing is serving. Two decisions: which receiver, and who cleans up.
 
 ```bash
-SOCK="${WBR_GPS_SOCKET:-/run/wbr-gps/gpsd.sock}"
+# All three levels, exactly as in section 3. Resolving only two is the bug
+# section 3 warns about, and it is just as silent here.
+SOCK="${WBR_GPS_SOCKET:-${WBR_GPS_SOCKET_DIR:+$WBR_GPS_SOCKET_DIR/gpsd.sock}}"
+SOCK="${SOCK:-/run/wbr-gps/gpsd.sock}"
 
 if [ ! -S "$SOCK" ]; then
-    # Let the daemon pick the receiver:
+    # Let the daemon pick the receiver. This is the right call on `main`: it
+    # opens both and hands over between them by itself.
     wbr-gpsd --socket "$SOCK" >> /tmp/wbr-gpsd.log 2>&1 &
     WBR_PID=$!
 
-    # ...or choose it yourself, which you MUST do on `main` if you want the
-    # u-blox rather than the GPSDO's timing receiver:
+    # Pinning one board is possible, but it costs you the fallback (see §2):
     #   wbr-gpsd --serial /dev/serial/by-id/usb-u-blox_AG_... --socket "$SOCK" &
 
     sleep 0.5
@@ -153,7 +165,7 @@ trap '[ -n "${WBR_PID:-}" ] && kill "$WBR_PID" 2>/dev/null' EXIT
 port, no `dialout`, `/run/wbr-gps` missing — otherwise looks like a working one
 while every row comes back blank. Check `kill -0` and say so.
 
-### Picking the u-blox/SparkFun yourself
+### If you do pin a board: identifying it
 
 The SparkFun board carries u-blox silicon and its USB descriptor is u-blox's own,
 so `by-id` reads:
@@ -162,9 +174,11 @@ so `by-id` reads:
 /dev/serial/by-id/usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00
 ```
 
-The string "SparkFun" never appears — do not match on it. A GPSDO's receiver is
-built for timing and is the weaker one while moving, so for a drive the u-blox
-should win:
+The string "SparkFun" never appears — do not match on it. The daemon matches the
+same way, case-insensitively on `u-blox` (`src/device_presence.cpp`). A GPSDO's
+receiver is built for timing and is the weaker one while moving, which is why
+`select_position()` prefers the survey board; a caller that must pin one can scan
+for it the same way:
 
 ```bash
 pick_receiver() {
@@ -186,12 +200,15 @@ arrives.
 
 | flag | meaning |
 |---|---|
-| `--socket PATH` | where to serve (default `/run/wbr-gps/gpsd.sock`) |
-| `--serial PATH` | use this receiver instead of autodetecting |
-| `--lock PATH` | singleton lock (default `/run/wbr-gps/wbr-gpsd.pid`) |
-| `--group NAME` | group for the socket; `--group ""` to skip the chown |
-| `--hid PATH` | GPSDO lock source; `--hid /dev/null` disables it |
+| `--socket PATH` | where to serve. The default is the §3 precedence, resolved at startup: `$WBR_GPS_SOCKET`, else `$WBR_GPS_SOCKET_DIR/gpsd.sock`, else `/run/wbr-gps/gpsd.sock` |
+| `--serial PATH` | pin this one receiver and open no second port (see §2) |
+| `--lock PATH` | singleton lock. The default is placed *beside* the resolved socket as `wbr-gpsd.pid`, so lock and socket can never end up in different directories |
+| `--group NAME` | group for the socket. **Default: empty, which leaves ownership untouched** — pass a name to chown it |
+| `--hid PATH` | GPSDO lock source. Default: autodiscover; `--hid /dev/null` disables it |
 | `--baud N` | serial baud (irrelevant for USB CDC devices) |
+| `--stale-ms N` | how long a position stays trustworthy, in ms (default `10000`) |
+| `--by-id-dir PATH` | override `/dev/serial/by-id` for the receiver scan; for tests |
+| `--foreground` | accepted and ignored — the daemon never daemonises |
 
 ---
 
@@ -213,11 +230,20 @@ On connect the daemon sends:
 Then `FIX` objects:
 
 ```json
-{"class":"FIX","seq":548,"device_present":true,"serial_ok":true,"hid_ok":true,
- "gpsdo_locked":true,"has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
+{"class":"FIX","seq":548,"device_present":true,"ext_ref_present":true,
+ "serial_ok":true,"hid_ok":true,"gpsdo_locked":true,
+ "has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
  "lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
- "time_utc":"090859.50","fix_age_ms":772,"position_source":"u-blox"}
+ "time_utc":"090859.50","fix_age_ms":772,"fix_mono_ms":41234567,
+ "position_source":"u-blox",
+ "fix":{"lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
+        "hdop":1.39,"satellites":5,"quality":1,"age_ms":772,"source":"u-blox"},
+ "last_known":{"lat":13.0028535,"lon":77.6798595,"alt_m":914.90,
+               "speed_kph":0.000,"age_ms":772,"source":"u-blox"}}
 ```
+
+That is the whole line as `src/json_io.cpp` emits it, in order. The flat fields
+come first by design — see the parser warning below.
 
 | field | type | meaning |
 |---|---|---|
@@ -234,8 +260,8 @@ Then `FIX` objects:
 | `alt_m` | float | metres |
 | `speed_kph` | float | from RMC |
 | `time_utc` | string | NMEA `hhmmss.ss`, not a date |
-| `fix_age_ms` | int | age of the position. The never-fixed sentinel **differs between builds** -- `0` on `main` and `feat/sparkfun-gnss`, `-1` on later ones. Never infer "fresh" from a small value: decide on `has_fix` first, and only then use the age |
-| `position_source` | string | which receiver the position came from. Exactly `"u-blox"` or `"lbe-1421"` (`gps_types.hpp`'s `kPositionSourceUBlox` / `kPositionSourceLeoBodnar`), or `""` before the first fix. **Match those spellings, not `"ublox"`.** Absent on `main` (`eb6001b`); present on `feat/sparkfun-gnss` and later |
+| `fix_age_ms` | int | age of the position in ms, or **`-1` when no fix has ever been seen**. Do not test `== 0` for "never" — a position that arrived this millisecond also reads `0`, so that test misreads the freshest possible fix as the absence of one. Never infer "fresh" from a small value either: decide on `has_fix` first, and only then use the age |
+| `position_source` | string | which receiver the position came from. Exactly `"u-blox"` or `"lbe-1421"` (`gps_types.hpp`'s `kPositionSourceUBlox` / `kPositionSourceLeoBodnar`), or `""` before the first fix and when the device could not be identified. **Match those spellings, not `"ublox"`.** This is the only field that separates "the survey board has a fix" from "the survey board is blind and this is the GPSDO's timing position": `serial_ok` cannot, because it is true when *either* port is held |
 
 With `watch`, raw sentences arrive too:
 
@@ -243,13 +269,14 @@ With `watch`, raw sentences arrive too:
 {"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0}
 ```
 
-**Treat the object as open: ignore keys you do not know.** The field list above is
-what `main` and `feat/sparkfun-gnss` emit. Later builds add four more:
+**Treat the object as open: ignore keys you do not know.** Current `main` emits
+all of these, including the four that older revisions of this document described
+as belonging only to "later builds":
 
 | field | type | meaning |
 |---|---|---|
 | `ext_ref_present` | bool | same value as `device_present`, under a name that says what it means: a Leo Bodnar is on USB, so an SDR can be pointed at an external 10 MHz |
-| `fix_mono_ms` | int | monotonic timestamp of the position, the raw input to `fix_age_ms` |
+| `fix_mono_ms` | int | monotonic timestamp of the position, the raw input to `fix_age_ms`. `0` means no fix has ever been seen, which is what makes `fix_age_ms` `-1` |
 | `fix` | object or `null` | the position **and its trust metadata together**; non-null only while the position is trustworthy |
 | `last_known` | object or `null` | non-null whenever a position has ever been measured, fix or not, carrying its real age |
 
@@ -395,8 +422,12 @@ The repo ships a tool for this, and it is the reliable option (`socat` is often
 not installed):
 
 ```bash
-./tools/gpsq --socket /run/wbr-gps/gpsd.sock     # prints HELLO then a FIX line
+./tools/gpsq                 # prints HELLO then a FIX line
 ```
+
+`gpsq` resolves the same three levels as §3, so it finds a prefix or container
+daemon with no argument. Pass `--socket PATH` only to reach one deliberately
+placed somewhere else.
 
 With `socat`, if it happens to be present:
 
@@ -479,7 +510,8 @@ An external consumer should hold itself to it by hand.
 
 ## 11. Acceptance checklist
 
-- [ ] `test -S /run/wbr-gps/gpsd.sock` passes while your program runs
+- [ ] `test -S "$SOCK"` passes while your program runs, with `$SOCK` resolved by
+      the §3 rule — **not** hardcoded to `/run/wbr-gps/gpsd.sock`
 - [ ] `get_once()` returns a dict, not `None`
 - [ ] `serial_ok` is `true`
 - [ ] with the antenna outside, `has_fix` becomes `true` and `lat`/`lon` are plausible
@@ -493,9 +525,16 @@ An external consumer should hold itself to it by hand.
 
 ## 12. Provenance of this document
 
-The field table is taken from `src/json_io.cpp`'s encoder on both `main`
-(`eb6001b`) and `feat/sparkfun-gnss` (`40eced3`) — the `snprintf` format string
-*is* the wire format.
+The field table is taken from `src/json_io.cpp`'s encoder on `main` — the
+`snprintf` format string *is* the wire format, so the table is in the order the
+daemon emits.
+
+Revised on 4 Dec 2026 against `main` at `af23b27`. The previous revision
+described a single-receiver `main` without `position_source` and a never-fixed
+`fix_age_ms` of `0`, and pointed consumers at `feat/sparkfun-gnss` for dual
+receiver support. All of that had been merged into `main` and the document had
+not followed; every such claim above is now checked against the source named
+beside it.
 
 The Python in §6 was extracted from this file and run against a live `wbr-gpsd`
 holding a receiver, on 4 Nov 2026. All of it passed:
@@ -512,12 +551,16 @@ holding a receiver, on 4 Nov 2026. All of it passed:
 9. watch() streamed        -> 7 FIX objects, seq 7..13
 ```
 
-The hand-over was measured on published `main` (`eb6001b`) with the GPSDO
-physically attached and a u-blox handed over by `--serial`: the daemon reported
-the u-blox's position (`lat=13.0029367 lon=77.6798117`), not the GPSDO's, for the
-whole run. The same chain on `feat/sparkfun-gnss` (`40eced3`) gave `16/16` on its
-own test suite and a real fix from the attached receiver
+The `--serial` hand-over was measured with the GPSDO physically attached and a
+u-blox pinned: the daemon reported the u-blox's position
+(`lat=13.0029367 lon=77.6798117`), not the GPSDO's, for the whole run. The
+dual-receiver path gave a real fix from the attached board
 (`lat=13.0030248 lon=77.6797032 fix=1 sats=3`).
 
-`tools/gpsq` was confirmed present on both refs. `sudo ./install.sh` was not
-exercised — everything above ran from a build directory.
+The §3 socket precedence was exercised end to end on `main`: with
+`WBR_GPS_SOCKET` set to a relative path the daemon bound there, put its lock
+beside it, created nothing under `/run/wbr-gps`, a second daemon refused on that
+lock, and `gpsq` reached the first through the same variable.
+
+`sudo ./install.sh` was not exercised — everything above ran from a build
+directory.

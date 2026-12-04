@@ -189,8 +189,7 @@ wbr_gps::get_once();               // one-shot, for a startup check
 
 **Python** — standard library only, nothing to install. The client is
 `scanner/wbr_gps_client.py` in SIGINT_GUI (its only user; it used to live here). Copy that
-single file to use it elsewhere; it reads `$WBR_GPS_SOCKET_DIR/gpsd.sock` like everything
-else. Outside the WBR tree, where that file is not to hand,
+single file to use it elsewhere. Outside the WBR tree, where that file is not to hand,
 [`docs/INTEGRATION.md`](docs/INTEGRATION.md) carries an equivalent client in full.
 
 ```python
@@ -236,17 +235,37 @@ way leaves your own targets' optimisation untouched.
 
 ## Wire protocol
 
-One JSON object per line over a Unix socket at `/run/wbr-gps/gpsd.sock`.
-Readable with any tool.
+One JSON object per line over a Unix socket. Readable with any tool.
+
+**Find the socket in this order — all three levels, never just the last:**
+
+1. `$WBR_GPS_SOCKET` — a complete path, overrides everything
+2. `$WBR_GPS_SOCKET_DIR/gpsd.sock` — a directory
+3. `/run/wbr-gps/gpsd.sock` — the compiled-in default
+
+A client that only checks (3) reports "GPS service down" on every prefix or
+container install while a healthy daemon serves two directories away. The `wbr`
+container root is exactly such an install. `default_socket_path()` resolves all
+three for anything linking `wbr_gps_core`; everyone else copies the eleven lines
+in [`docs/INTEGRATION.md`](docs/INTEGRATION.md) §3. An exported-but-empty
+variable counts as unset.
 
 ```
 {"class":"HELLO","proto":1,"daemon":"wbr-gpsd/1.0"}
-{"class":"FIX","seq":548,"device_present":true,"serial_ok":true,"hid_ok":true,
- "gpsdo_locked":true,"has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
+{"class":"FIX","seq":548,"device_present":true,"ext_ref_present":true,
+ "serial_ok":true,"hid_ok":true,"gpsdo_locked":true,
+ "has_fix":true,"fix_quality":1,"satellites":5,"hdop":1.39,
  "lat":13.0028535,"lon":77.6798595,"alt_m":914.90,"speed_kph":0.000,
- "time_utc":"090859.50","fix_age_ms":772}
+ "time_utc":"090859.50","fix_age_ms":772,"fix_mono_ms":41234567,
+ "position_source":"u-blox","fix":{...},"last_known":{...}}
 {"class":"NMEA","raw":"$GNRMC,...*6A","t_unix_ms":1788340141598,"dropped":0}
 ```
+
+`fix_age_ms` is `-1`, not `0`, when no fix has ever been seen. `position_source`
+is `"u-blox"` or `"lbe-1421"` and is the only field that says which of the two
+receivers the position came from. The flat `lat`/`lon` are emitted **before** the
+nested `fix`/`last_known` deliberately, so a substring scanner finds the flat
+pair; full field table in [`docs/INTEGRATION.md`](docs/INTEGRATION.md) §5.
 
 Requests are `{"op":"get"}` or `{"op":"watch","nmea":true}`. The `dropped`
 counter is how a client learns it fell behind — the daemon tells it rather than
